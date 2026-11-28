@@ -944,8 +944,10 @@ static void AutoHelpTick()
 // test harness (XUO_AUTO_QUIT=<seconds>): requests a clean client shutdown
 // (the normal quit path, including the config save) after the given number
 // of seconds - lets automated runs exercise the exact "quit" behavior that
-// writes crossuo.cfg instead of killing the process
-static void AutoQuitTick()
+// writes crossuo.cfg instead of killing the process. Queued from the frame
+// head, so the window procedure translates it before the game step of the
+// same frame: the last frame runs against a live world.
+static void AutoQuitRequest()
 {
     static const char *value = getenv("XUO_AUTO_QUIT");
     if (value == nullptr || value[0] == '\0')
@@ -959,15 +961,17 @@ static void AutoQuitTick()
         startTick = g_Ticks;
         return;
     }
-    if (g_Ticks - startTick >= quitAt)
+    static bool requested = false; // one post only: the teardown is not repeatable
+    if (requested || g_Ticks - startTick >= quitAt)
     {
-        Warning(Client, "auto-quit: clean shutdown requested (XUO_AUTO_QUIT=%s)", value);
+        requested = true;
         // the clean path: the window proc translates SDL_EVENT_QUIT into the
         // normal shutdown (config save included)
         SDL_Event ev;
         memset(&ev, 0, sizeof(ev));
         ev.type = SDL_EVENT_QUIT;
         SDL_PushEvent(&ev);
+        Warning(Client, "auto-quit: clean shutdown requested (XUO_AUTO_QUIT=%s)", value);
     }
 }
 
@@ -1030,23 +1034,25 @@ static bool RunFrame(bool &raised)
 
     // 2] Run main loop, packets, rendering etc..
     g_Ticks = SDL_GetTicks();
+    AutoQuitRequest(); // queued BEFORE the game step: the quit frame stays whole
     g_ConnectionManager.Recv();
     g_PacketManager.SendMegaClilocRequests();
     XUO_POLL_WEB_KEYBOARD();
     g_Game.Process(true);
     AutoHelpTick();
     ChatTestTick();
-    AutoQuitTick();
 
 #if defined(XUO_LAUNCHER_EMBEDDED)
     LauncherWindow_Render();
 #endif
 
-    // 3] Calculate proper delay based on settings and frame time.
-    // the test harness (XUO_AUTO_LOGIN) runs uncapped: the window is not
+    // 3] Calculate proper delay based on settings and frame time. A frame
+    // that already went through the window procedure's teardown (quit event)
+    // is the last one: sleeping on a destroyed window only delays the exit.
+    // The test harness (XUO_AUTO_LOGIN) runs uncapped: the window is not
     // focused during automated runs, which would apply the inactive-window
     // delay and mask the real frame cost being benchmarked
-    if (!TestAutoLogin())
+    if (!quit && !TestAutoLogin())
     {
         int32_t iDelay = g_GameWindow.GetRenderDelay();
 
@@ -1066,6 +1072,17 @@ static bool RunFrame(bool &raised)
     {
         raised = true;
         g_GameWindow.Raise(); // once, now that the first frame is on screen
+    }
+    if (quit && g_GameWindow.m_window != nullptr)
+    {
+        // the quit event was already translated by the window procedure: the
+        // frame inside the same iteration ran with the game already unloaded.
+        // SDL only delivers close/quit through the loop, so the window is
+        // still alive after a clean teardown - destroy it now, or sleeping at
+        // the bottom of this frame delays the actual exit (a test harness
+        // reads that as a hang and SIGKILLs the process between the unload
+        // and the process exit)
+        g_GameWindow.Destroy();
     }
     return quit;
 }

@@ -59,7 +59,13 @@
 #endif
 #include <windows.h>
 #else
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <execinfo.h> // backtrace + dladdr, Linux only
+#define VFS_TRAP_HAVE_BACKTRACE 1
+#endif
 #include <fcntl.h>
+#include <stdio.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -82,6 +88,9 @@
 // fixed claim batch: keeps the fault path allocation-free; a page covered by
 // more blocks than this resolves in several passes
 #define VFS_TRAP_BATCH 64
+// how long an unmap may wait for the kernel's own teardown of a managed
+// mapping before the unmap is reported as suspicious
+#define VFS_TRAP_UNMAP_SUSPICIOUS_MS 1500
 
 namespace
 {
@@ -320,6 +329,8 @@ enum vfs_trap_counter
     trap_dedup_waits,
     trap_chained,
     trap_flips,
+    trap_shutdown_faults, // faults handled after the handler was uninstalled
+    trap_handler_entries, // every delivery of SIGSEGV/SIGBUS to our handler
     trap_counter_count
 };
 
@@ -334,9 +345,62 @@ bool s_report_counters = false;
 // escape hatch (--streaming-trap=off): new mappings never protect pages
 bool s_traps = true;
 
-void trap_counter_inc(vfs_trap_counter which, uint64_t delta = 1)
+// the last chained fault, kept for the end-of-run report: written by the
+// fault path before it chains (so a report that follows a crash names the
+// mapping, page and frame that were refused); "why" is a string literal, so
+// storing its pointer is allocation-free and signal-path safe. `m` is null
+// when the address is not inside a managed mapping.
+const char *s_chain_reason = nullptr;
+uint8_t *s_chain_addr = nullptr;
+uint8_t *s_chain_base = nullptr;
+uint64_t s_chain_offset = 0;
+size_t s_chain_page = 0;
+int s_chain_page_state = -1;
+uint32_t s_chain_pending = 0;
+uint8_t s_chain_stuck = 0;
+uint8_t s_chain_flags = 0; // 1: sealed, 2: zombie, 4: traps enabled
+void *s_chain_frames[4] = {};
+int s_chain_frame_count = 0;
+
+void trap_record_chain(const char *reason, const uint8_t *addr, const vfs_trap_mapping *m)
 {
-    s_counters[which].fetch_add(delta, std::memory_order_relaxed);
+    s_chain_reason = reason;
+    s_chain_addr = const_cast<uint8_t *>(addr);
+    if (m != nullptr)
+    {
+        s_chain_base = m->base;
+        s_chain_offset = addr != nullptr ? uint64_t(addr - m->base) : 0;
+        s_chain_page = trap_page_of(s_chain_offset);
+        if (s_chain_page < m->page_state.size())
+        {
+            s_chain_page_state = int(m->page_state[s_chain_page]);
+            s_chain_pending = m->page_pending[s_chain_page];
+            s_chain_stuck = m->page_stuck[s_chain_page];
+        }
+        s_chain_flags = uint8_t((m->sealed ? 1 : 0) | (m->zombie ? 2 : 0) | (s_traps ? 4 : 0));
+    }
+    else
+    {
+        s_chain_base = nullptr;
+        s_chain_offset = 0;
+        s_chain_page = 0;
+        s_chain_page_state = -1;
+        s_chain_pending = 0;
+        s_chain_stuck = 0;
+        s_chain_flags = uint8_t(s_traps ? 4 : 0);
+    }
+#if defined(VFS_TRAP_HAVE_BACKTRACE)
+    s_chain_frame_count = backtrace(s_chain_frames, int(countof(s_chain_frames)));
+#else
+    s_chain_frame_count = 0; // symbols are resolved at the shutdown report instead
+#endif
+}
+
+// increments and returns the new value (the shutdown-fault latch reads its
+// first hit); relaxed is enough - only the owner thread compares
+uint64_t trap_counter_inc(vfs_trap_counter which, uint64_t delta = 1)
+{
+    return s_counters[which].fetch_add(delta, std::memory_order_relaxed) + delta;
 }
 
 uint64_t trap_counter_get(vfs_trap_counter which)
@@ -416,7 +480,15 @@ void trap_flip_pages(vfs_trap_mapping &m, uint64_t start, uint64_t end)
             continue;
         const size_t len = size_t(trap_page_span(page, m));
         if (!os_protect_read(m.base + page * s_page_size, len))
+        {
+            LOG_WARN(
+                "vfs_trap: flip failed page %zu of %s (offset %zu): errno %d",
+                page,
+                fs_path_ascii(m.path),
+                page * s_page_size,
+                errno);
             continue; // stays protected: the next fault re-runs resolution
+        }
         if (m.page_state[page] == trap_page_none)
             trap_counter_inc(trap_flips);
         m.page_state[page] = trap_page_readable;
@@ -842,10 +914,16 @@ bool trap_handle_fault(uint8_t *addr)
         std::lock_guard<std::mutex> lock(s_mutex);
         m = trap_find(addr);
         if (!m)
+        {
+            trap_record_chain("address outside every managed mapping", addr, nullptr);
             return false;
+        }
         offset = uint64_t(addr - m->base);
         if (offset >= m->size)
+        {
+            trap_record_chain("address past the mapped file end", addr, nullptr);
             return false; // exact end-of-file boundary: not ours
+        }
         trap_counter_inc(trap_faults);
         if (m->sealed)
         {
@@ -853,7 +931,9 @@ bool trap_handle_fault(uint8_t *addr)
         }
         else if (trap_page_stuck_at(*m, offset))
         {
-            return false; // degraded page: chain (anti-loop)
+            // degraded page: chain (anti-loop)
+            trap_record_chain("degraded page (mprotect never landed)", addr, m);
+            return false;
         }
         else
         {
@@ -879,7 +959,10 @@ bool trap_handle_fault(uint8_t *addr)
     const bool ok = trap_resolve_range(*m, start, start + len, true);
     trap_unpin(m);
     if (!ok)
+    {
+        trap_record_chain("resolver refused the range (no backend / not registered)", addr, m);
         return false;
+    }
     trap_counter_inc(trap_resolved);
     return true;
 }
@@ -929,6 +1012,99 @@ static const int s_trap_signals[VFS_TRAP_SIG_COUNT] = { SIGSEGV };
 struct sigaction s_previous_action[VFS_TRAP_SIG_COUNT];
 bool s_previous_valid[VFS_TRAP_SIG_COUNT] = {};
 
+void trap_dump_panic(int sig, siginfo_t *info, void *context);
+void trap_dump_panic_to(FILE *out, int sig);
+
+// one line per refusal plus a symbolised stack, written to `path` when it can
+// be opened (a build-flag switch names it) and always to stderr
+void trap_dump_panic_to(FILE *out, int sig)
+{
+    const char *reason = s_chain_reason != nullptr ? s_chain_reason : "(not recorded)";
+    fprintf(
+        out,
+        "vfs_trap: chained SIG%s (%s) at %p\n"
+        "  mapping: base %p offset %llu page %zu page_state %d pending %u stuck %u "
+        "sealed %d zombie %d traps %d\n",
+        sig == SIGBUS ? "BUS" : (sig == SIGSEGV ? "SEGV" : "?"),
+        reason,
+        (void *)s_chain_addr,
+        (void *)s_chain_base,
+        (unsigned long long)s_chain_offset,
+        s_chain_page,
+        s_chain_page_state,
+        s_chain_pending,
+        s_chain_stuck,
+        (s_chain_flags & 1) != 0,
+        (s_chain_flags & 2) != 0,
+        (s_chain_flags & 4) != 0);
+    const uint64_t faults = trap_counter_get(trap_faults);
+    const uint64_t resolved = trap_counter_get(trap_resolved);
+    const uint64_t zeroed = trap_counter_get(trap_zeroed);
+    const uint64_t stubbed = trap_counter_get(trap_stubbed);
+    const uint64_t chained = trap_counter_get(trap_chained);
+    const uint64_t flips = trap_counter_get(trap_flips);
+    fprintf(
+        out,
+        "  counters: faults %" PRIu64 " resolved %" PRIu64 " zeroed %" PRIu64 " stubbed %" PRIu64
+        " chained %" PRIu64 " flips %" PRIu64 " registry %zu\n",
+        faults,
+        resolved,
+        zeroed,
+        stubbed,
+        chained,
+        flips,
+        s_mappings.size());
+    for (int i = 0; i < s_chain_frame_count; ++i)
+    {
+#if defined(VFS_TRAP_HAVE_BACKTRACE)
+        Dl_info info{};
+        if (dladdr(s_chain_frames[i], &info) != 0 && info.dli_sname != nullptr)
+        {
+            fprintf(
+                out,
+                "  #%d %s + 0x%llx\n",
+                i,
+                info.dli_sname,
+                (unsigned long long)(uintptr_t)((const char *)s_chain_frames[i] -
+                                                (const char *)info.dli_saddr));
+            continue;
+        }
+#endif
+        fprintf(out, "  #%d %p\n", i, s_chain_frames[i]);
+    }
+    fflush(out);
+}
+
+// set once the refusal was reported, so a chain that re-enters (the kernel
+// delivers one signal per instruction on Apple silicon, even from the same
+// re-executed access) cannot loop the full dump and cannot "swallow" it
+int s_chain_reported = 0;
+
+void trap_dump_panic(int sig, siginfo_t *info, void *context)
+{
+    (void)info;
+    (void)context;
+    if (__atomic_exchange_n(&s_chain_reported, 1, __ATOMIC_RELAXED) != 0)
+        return;
+    trap_dump_panic_to(stderr, sig);
+    // the crash that follows is the pre-trap one: hand the signal to the
+    // default disposition. Anything else round-trips through the very latch
+    // that refused it (the kernel delivers one signal per faulting access,
+    // and a raise() from our own handler is swallowed on Linux), which is how
+    // a refused fault could kill the process without ever being reported
+    if (sig == SIGSEGV || sig == SIGBUS || sig == SIGABRT || sig == SIGFPE || sig == SIGILL)
+        signal(sig, SIG_DFL);
+    const char *dump = getenv("VFS_TRAP_DUMP");
+    if (dump != nullptr && *dump != '\0')
+    {
+        if (FILE *out = fopen(dump, "w"))
+        {
+            trap_dump_panic_to(out, sig);
+            fclose(out);
+        }
+    }
+}
+
 // chains to whatever was installed before us; the default action is restored
 // and re-raised (never returns) so a foreign segfault still crashes
 void trap_chain(int sig, siginfo_t *info, void *context)
@@ -952,12 +1128,16 @@ void trap_chain(int sig, siginfo_t *info, void *context)
             previous.sa_handler(sig);
         return;
     }
+    // about to recreate the pre-trap crash: leave the refusal (mapping, page
+    // state, reason) somewhere a crash report can be matched against
+    trap_dump_panic(sig, info, context);
     signal(sig, SIG_DFL);
     raise(sig);
 }
 
 void trap_sigaction(int sig, siginfo_t *info, void *context)
 {
+    trap_counter_inc(trap_handler_entries);
     // protection faults (holes) arrive as SEGV_ACCERR; SEGV_MAPERR is for
     // addresses outside any mapping, which the range check rejects below.
     // macOS SIGBUS carries Apple's BUS_* codes (and reports protection
@@ -967,6 +1147,7 @@ void trap_sigaction(int sig, siginfo_t *info, void *context)
         sig != SIGBUS && info->si_code != SEGV_ACCERR && info->si_code != SEGV_MAPERR)
     {
         trap_counter_inc(trap_chained);
+        trap_record_chain("foreign signal (not an access/protection fault)", nullptr, nullptr);
         trap_chain(sig, info, context);
         return;
     }
@@ -976,6 +1157,8 @@ void trap_sigaction(int sig, siginfo_t *info, void *context)
     if (vfs_trap_fault_is_write(context))
     {
         trap_counter_inc(trap_chained);
+        trap_record_chain(
+            "write to a trap page", reinterpret_cast<uint8_t *>(info->si_addr), nullptr);
         trap_chain(sig, info, context);
         return;
     }
@@ -989,6 +1172,198 @@ void trap_sigaction(int sig, siginfo_t *info, void *context)
 }
 
 #endif // defined(_WIN32)
+
+// prints what the run saw and rearms the counters for the next boot. Called
+// with every mapping already forgotten (see vfs_trap_shutdown): the report
+// exists so a shutdown-time crash has a readable "what was still protected"
+// trace next to it. Idle by default.
+void vfs_trap_report_and_reset()
+{
+    const uint64_t faults = trap_counter_get(trap_faults);
+    const uint64_t chained = trap_counter_get(trap_chained);
+    const uint64_t shutdown_faults = trap_counter_get(trap_shutdown_faults);
+    const bool interesting = chained != 0 || shutdown_faults != 0;
+    if (s_report_counters || interesting)
+    {
+        LOG_INFO(
+            "vfs_trap: faults %" PRIu64 " resolved %" PRIu64 " zeroed %" PRIu64 " stubbed %" PRIu64
+            " stub_served %" PRIu64 " dedup_waits %" PRIu64 " chained %" PRIu64 " flips %" PRIu64
+            " shutdown_faults %" PRIu64 " handler_entries %" PRIu64,
+            faults,
+            trap_counter_get(trap_resolved),
+            trap_counter_get(trap_zeroed),
+            trap_counter_get(trap_stubbed),
+            trap_counter_get(trap_stub_served),
+            trap_counter_get(trap_dedup_waits),
+            chained,
+            trap_counter_get(trap_flips),
+            shutdown_faults,
+            trap_counter_get(trap_handler_entries));
+        if (s_chain_reason != nullptr)
+        {
+            LOG_WARN(
+                "vfs_trap: last chained fault at %p (%s) mapping %p offset %llu page %zu "
+                "state %d pending %u stuck %u",
+                (void *)s_chain_addr,
+                s_chain_reason,
+                (void *)s_chain_base,
+                (unsigned long long)s_chain_offset,
+                s_chain_page,
+                s_chain_page_state,
+                s_chain_pending,
+                unsigned(s_chain_stuck));
+        }
+    }
+    for (auto &counter : s_counters)
+        counter.store(0, std::memory_order_relaxed);
+    s_chain_reason = nullptr;
+    s_chain_addr = nullptr;
+    s_chain_base = nullptr;
+    s_chain_offset = 0;
+    s_chain_page = 0;
+    s_chain_page_state = -1;
+    s_chain_pending = 0;
+    s_chain_stuck = 0;
+    s_chain_flags = 0;
+    s_chain_frame_count = 0;
+    __atomic_store_n(&s_chain_reported, 0, __ATOMIC_RELAXED);
+}
+
+static void trap_shutdown_dispatch_forward(void);
+
+} // namespace
+
+void vfs_trap_shutdown()
+{
+    // everything below needs the registry, so it runs on every call: an early
+    // boot failure can call this twice, and a second no-op would hide the
+    // counters the run produced
+    std::unique_lock<std::mutex> lock(s_mutex);
+    if (!s_handler_installed)
+    {
+        vfs_trap_report_and_reset();
+        return;
+    }
+#if defined(_WIN32)
+    RemoveVectoredExceptionHandler(reinterpret_cast<PVOID>(trap_veh));
+#else
+    // every mapping is forgotten below, but the game may still read through
+    // CMappedFile base pointers at teardown: keep a forwarding disposition
+    // that reports such a read (once per page) before handing the signal to
+    // whoever was installed before the trap
+    trap_shutdown_dispatch_forward();
+#endif
+    s_handler_installed = false;
+    // bounded wait for in-flight resolutions: they hold pins against the
+    // mappings they touch, and erasing a mapping under its resolver is a
+    // use-after-free
+    const uint64_t deadline = trap_now_ms() + VFS_TRAP_SHUTDOWN_WAIT_MS;
+    while (s_resolving > 0 && trap_now_ms() <= deadline)
+        s_cv.wait_for(lock, std::chrono::milliseconds(50));
+    // idle mappings leave the registry (forgotten, never unmapped: the game
+    // may still hold the base pointers at shutdown and unmap them through
+    // CMappedFile::Unload after this point - the pages leak by design).
+    // Mappings with resolutions still in flight turn zombie: the mapping
+    // object and its pages stay alive so no resolver is left holding freed
+    // state; they leak for the process teardown instead (see vfs_trap.h)
+    for (size_t i = 0; i < s_mappings.size();)
+    {
+        auto &m = *s_mappings[i];
+        if (m.resolving > 0)
+        {
+            m.zombie = true;
+            LOG_ERROR(
+                "vfs_trap: shutdown zombie for %s (%u resolution(s) still in flight)",
+                fs_path_ascii(m.path),
+                unsigned(m.resolving));
+            ++i;
+        }
+        else
+        {
+            s_mappings.erase(s_mappings.begin() + ptrdiff_t(i));
+        }
+    }
+    vfs_trap_report_and_reset();
+}
+
+namespace
+{
+
+#if !defined(_WIN32)
+static void trap_shutdown_fault(int sig, siginfo_t *info, void *context);
+static void trap_forward_previous(int sig, siginfo_t *info, void *context);
+
+// routes the signal slots through the reporting latch. The previous actions
+// are kept, not removed: the latch hands the original fault to them (or
+// releases the page), so whatever was layered above the trap - the process's
+// own crash reporter - still sees a real ucontext/siginfo.
+static void trap_shutdown_dispatch_forward(void)
+{
+    for (int i = 0; i < VFS_TRAP_SIG_COUNT; i++)
+    {
+        if (!s_previous_valid[i])
+            continue;
+        struct sigaction action;
+        memset(&action, 0, sizeof(action));
+        action.sa_sigaction = trap_shutdown_fault;
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&action.sa_mask);
+        sigaction(s_trap_signals[i], &action, nullptr);
+    }
+}
+
+static void trap_shutdown_fault(int sig, siginfo_t *info, void *context)
+{
+    const uint8_t *addr = reinterpret_cast<const uint8_t *>(info->si_addr);
+    const uint64_t seen = trap_counter_inc(trap_shutdown_faults);
+    if (seen == 1)
+    {
+        LOG_ERROR(
+            "vfs_trap: read of a trap page after vfs_trap_shutdown at %p (signal %d, code %d); "
+            "further faults on this page are silent",
+            (void *)addr,
+            int(sig),
+            int(info->si_code));
+        trap_record_chain("read of a trap page after vfs_trap_shutdown", addr, nullptr);
+    }
+    // the game-owned CMappedFile base is still mapped (forgotten, not
+    // unmapped): hand the page its real bytes so the read can complete; a
+    // page that cannot be released hands the original fault to the pre-trap
+    // action, exactly as a crash there would have looked before the VFS
+    const int page = int(reinterpret_cast<uintptr_t>(addr) / s_page_size) * s_page_size;
+    if (os_protect_read(reinterpret_cast<uint8_t *>(page), s_page_size))
+        return;
+    trap_counter_inc(trap_chained);
+    trap_forward_previous(sig, info, context);
+}
+
+// re-raises through the disposition installed before the trap: with SA_SIGINFO
+// handlers the original siginfo/ucontext are restored, otherwise the plain
+// handler/default action runs
+static void trap_forward_previous(int sig, siginfo_t *info, void *context)
+{
+    int slot = -1;
+    for (int i = 0; i < VFS_TRAP_SIG_COUNT; i++)
+    {
+        if (s_trap_signals[i] == sig)
+            slot = i;
+    }
+    const struct sigaction &previous = slot >= 0 ? s_previous_action[slot] : s_previous_action[0];
+    const bool valid = slot >= 0 && s_previous_valid[slot];
+    trap_dump_panic(sig, info, context); // leaves the default action armed
+    // a plain previous handler is the "no-VFS" action (a SA_SIGINFO one is the
+    // reporter that called into the trap and already produced its own report)
+    if (valid && !(previous.sa_flags & SA_SIGINFO) && previous.sa_handler != SIG_DFL &&
+        previous.sa_handler != SIG_IGN)
+        previous.sa_handler(sig);
+    for (int i = 0; i < VFS_TRAP_SIG_COUNT; i++)
+    {
+        if (s_trap_signals[i] == sig)
+            s_previous_valid[i] = false;
+    }
+    raise(sig);
+}
+#endif
 
 } // namespace
 
@@ -1101,74 +1476,15 @@ bool vfs_trap_install()
     return true;
 }
 
-void vfs_trap_shutdown()
-{
-    std::unique_lock<std::mutex> lock(s_mutex);
-    if (!s_handler_installed)
-        return;
-#if defined(_WIN32)
-    RemoveVectoredExceptionHandler(reinterpret_cast<PVOID>(trap_veh));
-#else
-    for (int i = 0; i < VFS_TRAP_SIG_COUNT; i++)
-    {
-        if (s_previous_valid[i])
-            sigaction(s_trap_signals[i], &s_previous_action[i], nullptr);
-        s_previous_valid[i] = false;
-    }
-#endif
-    s_handler_installed = false;
-    // bounded wait for in-flight resolutions: they hold pins against the
-    // mappings they touch, and erasing a mapping under its resolver is a
-    // use-after-free
-    const uint64_t deadline = trap_now_ms() + VFS_TRAP_SHUTDOWN_WAIT_MS;
-    while (s_resolving > 0 && trap_now_ms() <= deadline)
-        s_cv.wait_for(lock, std::chrono::milliseconds(50));
-    // idle mappings leave the registry (forgotten, never unmapped: the game
-    // may still hold the base pointers at shutdown and unmap them through
-    // CMappedFile::Unload after this point - the pages leak by design).
-    // Mappings with resolutions still in flight turn zombie: the mapping
-    // object and its pages stay alive so no resolver is left holding freed
-    // state; they leak for the process teardown instead (see vfs_trap.h)
-    for (size_t i = 0; i < s_mappings.size();)
-    {
-        auto &m = *s_mappings[i];
-        if (m.resolving > 0)
-        {
-            m.zombie = true;
-            LOG_ERROR(
-                "vfs_trap: shutdown zombie for %s (%u resolution(s) still in flight)",
-                fs_path_ascii(m.path),
-                unsigned(m.resolving));
-            ++i;
-        }
-        else
-        {
-            s_mappings.erase(s_mappings.begin() + ptrdiff_t(i));
-        }
-    }
-    const bool report = s_report_counters;
-    lock.unlock();
-    if (report)
-    {
-        // drain point (never in the fault path): preallocated counters only
-        vfs_trap_stats stats;
-        vfs_trap_stats_get(&stats);
-        printf(
-            "vfs_trap: faults %" PRIu64 " resolved %" PRIu64 " zeroed %" PRIu64 " stubbed %" PRIu64
-            " stub_served %" PRIu64 " dedup_waits %" PRIu64 " chained %" PRIu64 " flips %" PRIu64
-            "\n",
-            stats.faults,
-            stats.resolved,
-            stats.zeroed,
-            stats.stubbed,
-            stats.stub_served,
-            stats.dedup_waits,
-            stats.chained,
-            stats.flips);
-        fflush(stdout);
-    }
-}
-
+// diagnostics knobs (environment; no effect on the fault path):
+//   VFS_TRAP_DUMP=<path>  - the chain report of a refused fault is also written
+//                           to <path> (always to stderr): "chained SIGSEGV/BUS
+//                           (reason) at <addr>", the mapping base/offset/page/
+//                           page_state/pending/stuck/sealed/zombie/traps, the
+//                           counters and the last frames
+//   VFS_FAULT_COUNTERS=1  - print the trap counters at every vfs_trap_shutdown
+//                           (also printed when the run chained a fault or
+//                           touched a trap page after shutdown)
 uint8_t *vfs_trap_map(
     const fs_path &path,
     const VfsPlan &plan,
@@ -1303,6 +1619,13 @@ uint8_t *vfs_trap_map(
                     continue; // a concurrent resolution settled this page already
                 if (!os_protect_none(m.base + page * s_page_size, s_page_size))
                 {
+                    LOG_ERROR(
+                        "vfs_trap: could not protect page %zu/%zu (offset %zu) of %s: errno %d",
+                        page,
+                        pages,
+                        page * s_page_size,
+                        fs_path_ascii(path),
+                        errno);
                     protect_failed = true;
                     break;
                 }
@@ -1368,8 +1691,19 @@ bool vfs_trap_unmap(uint8_t *base)
         // being unmapped/erased under a live resolver
         const uint64_t deadline = trap_now_ms() + VFS_TRAP_WAIT_DEADLINE_MS;
         bool raced = m.resolving > 0;
+        const uint64_t wait_started = trap_now_ms();
         while (m.resolving > 0 && trap_now_ms() <= deadline)
             s_cv.wait_for(lock, std::chrono::milliseconds(50));
+        if (trap_now_ms() - wait_started >= VFS_TRAP_UNMAP_SUSPICIOUS_MS)
+        {
+            // a resolver that holds a pin this long waited on the fetch
+            // lane's own deadline: on macOS that wait also holds the trap
+            // lock against the kernel's page teardown below
+            LOG_WARN(
+                "vfs_trap: unmap of %s waited %" PRIu64 "ms on a resolver",
+                fs_path_ascii(m.path),
+                trap_now_ms() - wait_started);
+        }
         if (m.resolving > 0)
         {
             m.zombie = true;
