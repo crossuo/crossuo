@@ -37,6 +37,7 @@ struct shard_data
     const char *product_url; // plain data product url ("" = manual install,
                              // the client falls back to its default)
     const char *login_theme; // login screen theme url/path ("" = built-in)
+    const char *install_mode; // "install" = direct full download ("" = streaming)
 };
 
 // true when the url looks like a discord community link

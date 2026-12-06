@@ -184,7 +184,7 @@ static void vfs_store_synthesize_metadata(const VfsAsset &asset, std::vector<uin
 // order (uop hash + planned offset + ml + stored ul). Written into
 // UopHeader::Signature when the pack is created; on open, a mismatch means
 // the on-disk table was built for a different plan and must be recreated.
-static uint32_t vfs_store_plan_fingerprint(const VfsPlan::VfsFile &file)
+uint32_t vfs_store_plan_fingerprint(const VfsPlan::VfsFile &file)
 {
     std::vector<uint8_t> bytes;
     bytes.reserve(file.assets.size() * (sizeof(uint64_t) * 2 + sizeof(uint32_t) * 3));
@@ -1228,6 +1228,50 @@ static bool vfs_store_loose_prepare(const vfs_store_params &params, const VfsAss
 // headers + section + entry tables (all blocks still holes) and loose files
 // sized to their planned size (sparse). This is what makes g_FileManager
 // find valid, correctly sized files right after the blocking tier.
+bool vfs_store_install_pack(
+    const fs_path &path,
+    const VfsPlan::VfsFile &file,
+    const std::vector<std::vector<uint8_t>> &blobs)
+{
+    if (blobs.size() < file.assets.size())
+    {
+        LOG_ERROR("install pack: payload list too short: %s", file.name.c_str());
+        return false;
+    }
+    bool created = false;
+    FILE *fp = vfs_store_pack_open(path, file, &created);
+    if (!fp)
+        return false;
+    bool ok = true;
+    for (size_t i = 0; i < file.assets.size(); ++i)
+    {
+        const auto &asset = file.assets[i];
+        // holes keep their reserved table slot (nothing to write); an empty
+        // blob for a real asset would silently corrupt the pack: fail loudly
+        if (vfs_asset_is_hole(asset))
+            continue;
+        if (blobs[i].empty())
+        {
+            LOG_ERROR(
+                "install pack: empty payload for %s asset %zu (%s)",
+                file.name.c_str(),
+                i,
+                asset.blob.c_str());
+            ok = false;
+            break;
+        }
+        if (!vfs_store_pack_write_block(fp, file, i, asset, blobs[i]))
+        {
+            LOG_ERROR("install pack: block write failed: %s asset %zu", file.name.c_str(), i);
+            ok = false;
+            break;
+        }
+    }
+    const bool flushed = fflush(fp) == 0;
+    fclose(fp);
+    return ok && flushed;
+}
+
 bool vfs_store_prepare(const VfsPlan &plan, const vfs_store_params &params)
 {
     fs_path_create(params.install_dir);

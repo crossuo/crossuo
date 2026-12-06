@@ -29,9 +29,17 @@ void Splash_Shutdown();
 
 // True once the splash texture is ready to be drawn.
 bool Splash_IsReady();
+// true when a quit/close was routed through the splash's event pump (the
+// boot stage must cancel its blocking work and exit cleanly: the main loop
+// is not running yet, so nobody else consumes the request)
+bool Splash_QuitRequested();
 
 // Draws a determinate progress bar under the splash image (clamped to
 // 0..1). Values stick until changed; call before Splash_Render().
 // Native only: the web build ignores it (the browser shell page owns the
 // streamed-install progress there).
 void Splash_SetProgress(float done01);
+// install-mode progress line rendered below the bar (native only; no-op on
+// web): `text` left-aligned at the bar's left edge (the file name),
+// `textRight` right-aligned at its right edge (the counters)
+void Splash_SetProgressText(const char *text, const char *textRight = nullptr);

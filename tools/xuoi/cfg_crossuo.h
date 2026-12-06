@@ -30,6 +30,9 @@ CFG_FIELD(crossuo, shardname, {}, astr_t)
 // the shard provides them (an explicit empty value would clear the client
 // default); keys match src/Config.cpp s_Keys
 CFG_FIELD(crossuo, producturl, {}, astr_t)
+CFG_FIELD(crossuo, installmode, {}, astr_t)
+// data-mode pin: "streaming" = on-demand streaming, "install" (or empty -
+// the default) = direct full download; keys match src/Config.cpp s_Keys
 CFG_FIELD(crossuo, shardweb, {}, astr_t)
 CFG_FIELD(crossuo, shardaccount, {}, astr_t)
 CFG_FIELD(crossuo, shardhelp, {}, astr_t)

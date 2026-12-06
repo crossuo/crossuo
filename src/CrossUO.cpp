@@ -442,7 +442,75 @@ bool CGame::InstallWebBootPoll()
 bool CGame::InstallContinue()
 {
     Info(Client, "loading files");
-    if (vfs_enabled() && !vfs_boot([](float done01, const char *label) {
+#if !defined(XUO_EMSC)
+    // install mode (--install / InstallMode=install): a direct full
+    // download of every product file - no streaming, no vfs cache. The
+    // splash covers the whole install: "Downloading <file>... N/F files,
+    // X/Y MB". On success vfs flips streaming off and the game plain-maps
+    // the installed files, exactly like a manual data path.
+    if (vfs_enabled() && vfs_get_params().full_install)
+    {
+        const bool ok = vfs_install_all([](const vfs_install_progress *p) {
+            if (Splash_QuitRequested())
+            {
+                vfs_install_cancel(); // window closed: stop the download
+            }
+            char left[160];
+            char right[64];
+            snprintf(left, sizeof(left), "Downloading %s", p->file_name != nullptr ? p->file_name : "");
+            snprintf(
+                right,
+                sizeof(right),
+                "%zu/%zu files, %llu/%llu MB",
+                p->files_done,
+                p->files_total,
+                (unsigned long long)(p->bytes_done >> 20),
+                (unsigned long long)(p->bytes_total >> 20));
+            Splash_SetProgressText(left, right);
+            Splash_SetProgress(p->bytes_total != 0 ? float(double(p->bytes_done) / double(p->bytes_total)) : 0.0f);
+            Splash_RenderAndPumpEvents(); // pump: keeps the splash repainting
+        });
+        Splash_SetProgress(1.0f);
+        Splash_SetProgressText(ok ? "Install complete." : "");
+        Splash_Render();
+        if (!ok && Splash_QuitRequested())
+        {
+            // the splash consumed the close request WITHOUT running
+            // OnDestroy (that would tear the game down under the still
+            // running install workers): the workers are joined now, so
+            // unwind in order - vfs, game teardown, exit. The main loop
+            // never started, so there is nothing else to unwind
+            vfs_shutdown();
+            Uninstall();
+            Info(Client, "install cancelled by window close");
+            SDL_Quit();
+            exit(EXIT_SUCCESS);
+        }
+        if (!ok)
+        {
+            const auto errMsg =
+                astr_t("The data installation failed.\n"
+                       "Check the log for details (unreachable patch server\n"
+                       "or a failed download) and try again - already\n"
+                       "downloaded files are kept for the next attempt.\nData dir: ") +
+                vfs_install_path();
+            g_GameWindow.ShowMessage(errMsg, "Data install");
+            Error(Client, "%s", errMsg.c_str());
+            vfs_shutdown();
+            return false;
+        }
+        Splash_SetProgressText("");
+        Info(Client, "install complete");
+    }
+    else
+#endif
+        if (vfs_enabled())
+    {
+        const bool ok = vfs_boot([](float done01, const char *label) {
+            if (Splash_QuitRequested())
+            {
+                vfs_boot_cancel(); // window closed: stop the boot
+            }
             static float lastLogged = -1.0f;
             if (label && *label && done01 != lastLogged)
             {
@@ -451,18 +519,31 @@ bool CGame::InstallContinue()
             }
             Splash_SetProgress(done01);
             Splash_RenderAndPumpEvents(); // pump: keeps the splash repainting
-        }))
-    {
-        const auto errMsg =
-            astr_t("The streamed data installation failed.\n"
-                   "Check the log for details (missing core files or an\n"
-                   "unreachable patch server) and try again - already\n"
-                   "downloaded data is kept for the next attempt.\nStreaming dir: ") +
-            vfs_install_path();
-        g_GameWindow.ShowMessage(errMsg, "Streaming install");
-        Error(Client, "%s", errMsg.c_str());
-        vfs_shutdown();
-        return false;
+        });
+        if (!ok && Splash_QuitRequested())
+        {
+            // the splash consumed the close request WITHOUT running
+            // OnDestroy: the boot unwound already (workers stopped), so
+            // unwind in order - vfs, game teardown, exit
+            vfs_shutdown();
+            Uninstall();
+            Info(Client, "streaming boot cancelled by window close");
+            SDL_Quit();
+            exit(EXIT_SUCCESS);
+        }
+        if (!ok)
+        {
+            const auto errMsg =
+                astr_t("The streamed data installation failed.\n"
+                       "Check the log for details (missing core files or an\n"
+                       "unreachable patch server) and try again - already\n"
+                       "downloaded data is kept for the next attempt.\nStreaming dir: ") +
+                vfs_install_path();
+            g_GameWindow.ShowMessage(errMsg, "Streaming install");
+            Error(Client, "%s", errMsg.c_str());
+            vfs_shutdown();
+            return false;
+        }
     }
 #if defined(XUO_EMSC)
     // web: hold on the splash until the WHOLE streamed install is on disk.

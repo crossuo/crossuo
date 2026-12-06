@@ -207,6 +207,13 @@ static bool InitCli(int argc, char *argv[])
     // --streaming=<dir> parse (empty value = the default streaming dir)
     g_cli["streaming"].type(po::string).description(
         "streamed install mode, optional value = install dir");
+    g_cli["install"].description(
+        "installation mode: fetch every product file directly into the"
+        " data path (no streaming, no vfs cache) - a full blocking download"
+        " with splash progress; incremental after the first install. This"
+        " is the DEFAULT data mode; --streaming opts into streaming"
+        " instead. Shards can pin either with InstallMode=install|streaming"
+        " (crossuo.cfg / shards.cfg); ignored on the web build");
     g_cli["streaming-offline"].description(
         "streaming: never hit the network, cache only");
     g_cli["streaming-no-update"].description(
@@ -323,6 +330,14 @@ bool load_config()
         params.store_backend = vfs_store_backend_sparse;
         params.subset = vfs_subset_web;
         params.traps = false;
+#else
+        // data mode: installation (--install semantics: a direct full
+        // download, no vfs cache) is the DEFAULT; --streaming on the command
+        // line or the shard config (InstallMode=streaming) opts into the
+        // on-demand streaming pipeline. The web build ignores both: its
+        // streaming is the only data source there
+        params.full_install =
+            !(g_cli["streaming"].was_set() || g_Config.DataInstallMode == astr_t("streaming"));
 #endif
         params.offline = g_cli["streaming-offline"].was_set();
         params.update_check = !g_cli["streaming-no-update"].was_set();
@@ -522,25 +537,42 @@ bool load_config()
         config_exists && g_Config.CustomPathSet &&
         fs_path_exists(fs_path_join(g_UOPath, "cache", "state", "plan.bin"));
 
-    // streaming-mode selection, in order of precedence:
-    //  1] --streaming on the command line: stream into the given (or
+    // data-mode selection, in order of precedence:
+    //  1] --streaming[=dir] on the command line: stream into the given (or
     //     default) directory, even when a data path is configured
     //  2] a config file whose data path is a streamed installation: stream
-    //     into the configured directory
+    //     into the configured directory (it may hold holes - plain mapping
+    //     or an install pass over it would serve broken data)
     //  3] a config file with any other data path: use that installation,
-    //     no streaming (the original behavior)
+    //     no download (the original behavior)
     //  4] otherwise (no config file, or a config without a data path):
-    //     stream automatically - the streamed install replaces the
-    //     launcher-driven setup
+    //     INSTALL automatically - the direct full download is the default
+    //     data mode
+    //
+    // the pipeline boolean below only decides whether the streamed data
+    // pipeline (per-shard dir, manifest plan) runs at all; WHICH fetch
+    // strategy it uses (install vs streaming) is params.full_install. An
+    // explicit InstallMode=streaming in the config opts into streaming
+    // inside the pipeline; --install forces the pipeline like --streaming
+    // does (explicit user intent)
 #if defined(XUO_EMSC)
     // web: the streamed install is the ONLY data source - a config file
     // (e.g. /crossuo.cfg persisted with the login credentials) must never
-    // disable it, whatever it carries
+    // disable it, whatever it carries. InstallMode is ignored there
     const bool streaming = true;
 #else
     const bool streaming = g_cli["streaming"].was_set() || custom_path_is_streamed ||
-                           !(config_exists && g_Config.CustomPathSet);
+                           g_cli["install"].was_set() || !(config_exists && g_Config.CustomPathSet);
     g_Config.StreamingMode = streaming;
+    if (!streaming && g_Config.DataInstallModeSet && !g_Config.DataInstallMode.empty())
+    {
+        Warning(
+            Client,
+            "InstallMode=%s ignored: a local data path is configured"
+            " (delete CustomPath from the config to install into the"
+            " per-shard data directory)",
+            g_Config.DataInstallMode.c_str());
+    }
 #endif
     if (streaming)
     {
@@ -550,6 +582,11 @@ bool load_config()
             // keep the streamed install where the config points
             params.install_dir = g_UOPath;
             params.blobs_dir = fs_path_join(params.install_dir, "cache", "blobs");
+            // and keep STREAMING into it: the install may hold holes (an
+            // on-demand tier not converged yet), which the install mode's
+            // size+fingerprint skip would accept as complete - serving
+            // broken data. Streaming stays until the dir is converged
+            params.full_install = false;
         }
         vfs_set_params(params);
         g_UOPath = fs_path_from(vfs_install_path());

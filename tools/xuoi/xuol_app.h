@@ -77,6 +77,7 @@ struct shard_profile
     astr_t clienttype;
     bool crypt = false;
     astr_t product_url;
+    astr_t install_mode; // "install" = direct full download ("" = streaming)
     astr_t web;
     astr_t account_page;
     astr_t help;

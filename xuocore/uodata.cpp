@@ -1695,11 +1695,21 @@ bool CFileManager::UopLoadFile(CUopMappedFile &file, const char *uopFilename, bo
     // every entry) while the game asks for the stock client's mixed-case
     // names, so the literal check only passes once a previous boot restored
     // the install; when streaming is on the map below resolves the request
-    // through the case-normalized managed lookup (CMappedFile::Load), so
-    // only short-circuit when there is no managed install to ask
-    if (!fs_path_exists(path) && !vfs_enabled())
+    // through the case-normalized managed lookup (CMappedFile::Load). A
+    // plain-mapped install (install mode, manual installs on a case-sensitive
+    // filesystem) resolves through the case-insensitive data-path index
+    // instead: the literal name never exists there
+    if (!fs_path_exists(path))
     {
-        return false;
+        const fs_path resolved = fs_insensitive(path);
+        if (fs_path_exists(resolved))
+        {
+            path = resolved;
+        }
+        else if (!vfs_enabled())
+        {
+            return false;
+        }
     }
 
     if (!file.Load(path))

@@ -4247,6 +4247,25 @@ static void vfs_boot_background(VfsPlan plan, std::vector<vfs_boot_item> items, 
     vfs_state_fold(plan);
 }
 
+// boot cancellation (window close during the splash): the client's progress
+// callback flags this, the in-flight T0 batch is unblocked and the boot
+// unwinds through its regular failure path
+static std::atomic<bool> s_boot_cancel{ false };
+
+void vfs_boot_cancel()
+{
+    // flag only: this is called from the boot's progress callback, which
+    // vfs_fetch_batch invokes with the engine mutex held - stopping the
+    // pool here would self-deadlock. The batch loop polls this flag and
+    // abandons the rest; the unwind path (or vfs_shutdown) stops the pool
+    s_boot_cancel = true;
+}
+
+bool vfs_boot_cancelled()
+{
+    return s_boot_cancel;
+}
+
 bool vfs_boot(void (*progress)(float done01, const char *label))
 {
     if (!vfs_enabled())
@@ -4254,6 +4273,7 @@ bool vfs_boot(void (*progress)(float done01, const char *label))
         LOG_ERROR("vfs_boot called while streaming is disabled");
         return false;
     }
+    s_boot_cancel = false;
     if (s_boot_started)
         return true;
 
@@ -4287,6 +4307,13 @@ bool vfs_boot(void (*progress)(float done01, const char *label))
     if (!vfs_boot_plan(plan, &diff, &drifted))
     {
         vfs_fetch_stop();
+        return false;
+    }
+    if (s_boot_cancel)
+    {
+        LOG_INFO("boot: cancelled");
+        vfs_fetch_stop();
+        vfs_runtime_close();
         return false;
     }
     // CAS the browser cache on the product serial (http.h): every url the
@@ -4684,6 +4711,16 @@ bool vfs_boot(void (*progress)(float done01, const char *label))
     else
         vfs_boot_materialize(plan, &t0, &stats);
 
+    if (s_boot_cancel)
+    {
+        LOG_INFO("boot: cancelled in the blocking tier");
+        vfs_fetch_stop();
+        vfs_runtime_close(); // journal + recorder were opened before T0
+        if (progress)
+            progress(1.0f, "cancelled");
+        return false;
+    }
+
     // every core asset must be in place: a missing T0 file is a boot failure
     // naming the file
     bool failed = false;
@@ -4838,3 +4875,458 @@ bool vfs_fetch_all(void (*progress)(float done01, const char *label))
         return false;
     return vfs_fetch_batch(tails, sizes, 1, false, progress);
 }
+
+// ---------------------------------------------------------------------------
+// install mode (params.full_install): fetch every product file directly
+// into the install dir. No blob store, no state DB, no traps, no tiers, no
+// background sweep - one blocking download pass with splash progress.
+// Orthogonal to streaming: the streaming boot never reads any of this.
+// ---------------------------------------------------------------------------
+
+// manifest recursion over plain HTTP (the fetch engine is not running in
+// install mode; the store would answer with an empty cache). Same contract
+// as the engine's vfs_fetch_manifest_fn
+static bool vfs_install_manifest_fn(
+    void *context,
+    const char *url,
+    const char *rel_path,
+    const char *local_path,
+    uint8_t *buffer,
+    size_t *size)
+{
+    (void)context;
+    (void)local_path;
+    if (!url || !buffer || !size)
+        return false;
+    std::vector<uint8_t> data;
+    if (!http_get_binary(url, data) || data.empty())
+    {
+        LOG_ERROR("install: manifest fetch failed: %s (%s)", url, rel_path);
+        return false;
+    }
+    if (data.size() > *size)
+    {
+        LOG_ERROR("install: manifest too large: %s (%zu > %zu)", rel_path, data.size(), *size);
+        return false;
+    }
+    memcpy(buffer, data.data(), data.size());
+    *size = data.size();
+    return true;
+}
+
+// the install plan: manifest entrypoint like the streaming boot, but with
+// the plain-HTTP manifest fetch and NO range refinement - whole files stay
+// whole, so a single-asset file installs as one verbatim download
+static bool vfs_install_plan_build(VfsPlan &out_plan)
+{
+    if (!vfs_params_dirs_ready())
+        return false;
+    if (!vfs_boot_product_fetch())
+        return false;
+    vfs_manifest_params mparams;
+    mparams.product_file = s_params.product_file;
+    mparams.product_url = s_params.product_url;
+    mparams.blobs_dir = s_params.blobs_dir;
+    if (!s_params.offline)
+    {
+        mparams.fetch = vfs_install_manifest_fn;
+        mparams.fetch_context = nullptr;
+    }
+    if (!vfs_manifest_build(mparams, out_plan))
+        return false;
+    vfs_manifest_apply_subset(out_plan, s_params.subset);
+    return true;
+}
+
+// the install skip-check: the file is already on disk for THIS plan
+// (planned size, and for packs the table fingerprint)
+static bool vfs_install_file_present(const VfsPlan::VfsFile &file, const fs_path &path)
+{
+    FILE *fp = fopen(fs_path_ascii(path), "rb");
+    if (!fp)
+        return false;
+    bool present = false;
+    if (fseek(fp, 0, SEEK_END) == 0)
+    {
+        const long size = ftell(fp);
+        if (uint64_t(size) == file.size)
+        {
+            if (file.is_uop)
+            {
+                UopHeader header;
+                present = fseek(fp, 0, SEEK_SET) == 0 &&
+                          fread(&header, sizeof(header), 1, fp) == 1 &&
+                          header.Magic == MYP_MAGIC &&
+                          header.Signature == vfs_store_plan_fingerprint(file);
+            }
+            else
+            {
+                present = true;
+            }
+        }
+    }
+    fclose(fp);
+    return present;
+}
+
+// install cancellation (window close during the splash): workers stop
+// between pieces, the coordinator joins them and returns false
+static std::atomic<bool> s_install_cancel{ false };
+
+void vfs_install_cancel()
+{
+    s_install_cancel = true;
+}
+
+bool vfs_install_cancelled()
+{
+    return s_install_cancel;
+}
+
+// the distinct blob tails a file needs: single-asset files are one blob,
+// packs may carry their blocks split over several blobs (each a separate
+// URL) - each one is a progress unit of its own, or a big pack would look
+// stuck on the previously completed file for its whole download
+static size_t vfs_install_file_units(const VfsPlan &plan, size_t file_index)
+{
+    const auto &file = plan.files[file_index];
+    if (!file.is_uop || file.assets.empty())
+        return 1;
+    std::set<astr_t> tails;
+    for (const auto &asset : file.assets)
+    {
+        if (!vfs_asset_is_hole(asset))
+            tails.insert(asset.blob);
+    }
+    return tails.empty() ? 1 : tails.size();
+}
+
+// the bytes the transfer actually moves for a file: singles move their
+// whole payload; packs move their blobs' shipped (compressed) sizes - not
+// the assembled file size, which the progress bar must stay proportional to
+static uint64_t vfs_install_file_bytes(const VfsPlan &plan, size_t file_index)
+{
+    const auto &file = plan.files[file_index];
+    if (!file.is_uop || file.assets.empty())
+        return file.size;
+    std::set<astr_t> tails;
+    uint64_t bytes = 0;
+    for (const auto &asset : file.assets)
+    {
+        if (vfs_asset_is_hole(asset))
+            continue;
+        if (tails.insert(asset.blob).second)
+            bytes += asset.ct == 0 ? uint64_t(asset.ul) : uint64_t(asset.cl);
+    }
+    return bytes;
+}
+
+// one file, whole: single-asset files download verbatim (the aops/uog "final
+// files" case), packs fetch their distinct block blobs and reconstruct
+// through the store's pack writer (the streaming materializer's layout).
+// `piece` reports every pack blob as it lands (the piece's display name is
+// the blob tail, "<pack>/<hash>" - the name the manifest gives the URL)
+static bool vfs_install_file(
+    const VfsPlan &plan,
+    size_t file_index,
+    const fs_path &install_dir,
+    const std::function<void(const astr_t &name, uint64_t bytes)> &piece)
+{
+    const auto &file = plan.files[file_index];
+    const auto path = fs_path_join(install_dir, file.name);
+    fs_path_create(fs_directory(path));
+
+    if (!file.is_uop && file.assets.size() == 1)
+    {
+        const auto &asset = file.assets.front();
+        if (vfs_asset_is_hole(asset))
+            return true;
+        if (s_install_cancel)
+            return false;
+        const astr_t url = plan.file_repo + asset.blob;
+        std::vector<uint8_t> blob;
+        if (!http_get_binary(url.c_str(), blob) || blob.empty())
+        {
+            LOG_ERROR("install: download failed: %s (%s)", file.name.c_str(), url.c_str());
+            return false;
+        }
+        std::vector<uint8_t> payload;
+        if (vfs_store_asset_inflate(asset, blob, &payload) != 0)
+        {
+            LOG_ERROR("install: payload decode failed: %s (%s)", file.name.c_str(), url.c_str());
+            return false;
+        }
+        return vfs_file_write_atomic(fs_path_ascii(path), payload);
+    }
+
+    // pack: fetch every distinct blob of the file (a pack's blocks usually
+    // share one blob; distinct tails only when the manifest splits them)
+    std::map<astr_t, size_t> blob_slot;
+    std::vector<astr_t> tails;
+    for (const auto &asset : file.assets)
+    {
+        if (vfs_asset_is_hole(asset))
+            continue;
+        auto found = blob_slot.find(asset.blob);
+        if (found == blob_slot.end())
+        {
+            found = blob_slot.emplace(asset.blob, tails.size()).first;
+            tails.push_back(asset.blob);
+        }
+    }
+    std::vector<std::vector<uint8_t>> blobs(tails.size());
+    for (size_t i = 0; i < tails.size(); ++i)
+    {
+        if (s_install_cancel)
+            return false;
+        const astr_t url = plan.file_repo + tails[i];
+        if (!http_get_binary(url.c_str(), blobs[i]) || blobs[i].empty())
+        {
+            LOG_ERROR(
+                "install: download failed: %s blob %s (%s)",
+                file.name.c_str(),
+                tails[i].c_str(),
+                url.c_str());
+            return false;
+        }
+        piece(tails[i], uint64_t(blobs[i].size()));
+    }
+    // map blobs back to per-asset slots for the pack writer
+    std::vector<std::vector<uint8_t>> asset_blobs(file.assets.size());
+    for (size_t ai = 0; ai < file.assets.size(); ++ai)
+    {
+        if (vfs_asset_is_hole(file.assets[ai]))
+            continue;
+        asset_blobs[ai] = std::move(blobs[blob_slot[file.assets[ai].blob]]);
+    }
+    return vfs_store_install_pack(path, file, asset_blobs);
+}
+
+// shared progress state: workers bump counters, the coordinator thread (the
+// caller - splash pumping must stay on the main thread) reports
+struct vfs_install_shared
+{
+    std::mutex mutex;
+    size_t files_done = 0;   // progress units completed (files and pack blobs)
+    size_t units_failed = 0; // units of files that failed (they never tick)
+    uint64_t bytes_done = 0;
+    astr_t current_name; // file or blob piece a worker most recently ticked
+    bool ticked = false; // a tick happened since the last report
+};
+
+bool vfs_install_all(void (*progress)(const vfs_install_progress *progress))
+{
+    if (!s_params.enabled)
+    {
+        LOG_ERROR("install: called while the streaming params are not set");
+        return false;
+    }
+    if (s_params.offline)
+    {
+        LOG_ERROR("install: offline mode cannot download");
+        return false;
+    }
+    http_init(); // no boot ran: this owns the layer's lazy setup (idempotent)
+    s_install_cancel = false;
+
+    // 1] plan: manifest entrypoint, no refinement; the persisted plan (the
+    // previous install's manifest) is what makes later runs incremental
+    VfsPlan plan;
+    if (!vfs_install_plan_build(plan))
+    {
+        LOG_ERROR("install: could not build the product plan");
+        return false;
+    }
+    const auto plan_path = fs_path_join(s_params.state_dir, "plan.bin");
+    VfsPlan persisted;
+    vfs_plan_diff_result diff;
+    if (vfs_plan_load(plan_path, persisted) && !persisted.files.empty())
+    {
+        vfs_manifest_apply_subset(persisted, s_params.subset);
+        vfs_plan_diff(persisted, plan, &diff);
+    }
+
+    // 2] job list: files whose on-disk bytes are not already this plan's.
+    // The size+fingerprint skip handles serial-identical boots and delta
+    // updates alike; diff-affected files always reinstall (covers a content
+    // change that keeps the layout fingerprint)
+    std::set<uint32_t> changed_files;
+    for (const auto &item : diff.changed)
+        changed_files.insert(item.file_index);
+    for (const auto &item : diff.added)
+        changed_files.insert(item.file_index);
+
+    std::vector<size_t> jobs;
+    std::vector<bool> needs(plan.files.size(), false);
+    size_t files_total = 0; // progress units: files and pack blob pieces
+    uint64_t bytes_total = 0;
+    for (size_t fi = 0; fi < plan.files.size(); ++fi)
+    {
+        const auto &file = plan.files[fi];
+        if (file.streamable)
+            continue; // subset-retained metadata: stream-lane bytes only
+        files_total += vfs_install_file_units(plan, fi);
+        bytes_total += vfs_install_file_bytes(plan, fi);
+        const bool present =
+            vfs_install_file_present(file, fs_path_join(s_params.install_dir, file.name));
+        if (!present || changed_files.count(uint32_t(fi)) != 0)
+        {
+            needs[fi] = true;
+            jobs.push_back(fi);
+        }
+    }
+    LOG_INFO(
+        "install: %zu files (%llu MB), %zu to download",
+        files_total,
+        (unsigned long long)(bytes_total >> 20),
+        jobs.size());
+
+    vfs_install_shared shared;
+    {
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        for (size_t fi = 0; fi < plan.files.size(); ++fi)
+        {
+            const auto &file = plan.files[fi];
+            if (file.streamable || needs[fi])
+                continue;
+            // already on disk: its units and transfer bytes count as done
+            shared.files_done += vfs_install_file_units(plan, fi);
+            shared.bytes_done += vfs_install_file_bytes(plan, fi);
+        }
+    }
+    const auto report = [&]()
+    {
+        if (!progress)
+            return;
+        vfs_install_progress p;
+        {
+            std::lock_guard<std::mutex> lock(shared.mutex);
+            p.file_name = shared.current_name.empty() ? nullptr : shared.current_name.c_str();
+            p.files_done = shared.files_done;
+            p.bytes_done = shared.bytes_done;
+        }
+        p.files_total = files_total;
+        p.bytes_total = bytes_total;
+        progress(&p);
+    };
+
+    // 3] download workers: one file at a time per worker (peak memory is
+    // workers x the largest blob, never the whole product). Workers only
+    // bump counters; the coordinator below reports at a few Hz, so the
+    // splash pump stays on the caller's thread
+    std::atomic<size_t> next_job{ 0 };
+    std::atomic<size_t> failures{ 0 };
+    auto worker = [&]()
+    {
+        for (;;)
+        {
+            const size_t i = next_job.fetch_add(1);
+            if (i >= jobs.size() || s_install_cancel)
+                return;
+            const size_t fi = jobs[i];
+            const auto &file = plan.files[fi];
+            const size_t units = vfs_install_file_units(plan, fi);
+            size_t pieces = 0; // units this file already reported
+            const auto piece = [&](const astr_t &name, uint64_t bytes)
+            {
+                std::lock_guard<std::mutex> lock(shared.mutex);
+                ++shared.files_done;
+                ++pieces;
+                shared.bytes_done += bytes;
+                shared.current_name = name;
+                shared.ticked = true;
+            };
+            if (!vfs_install_file(plan, fi, s_params.install_dir, piece))
+            {
+                ++failures;
+                // the unreported units must still count, or the coordinator
+                // below would wait forever for them
+                std::lock_guard<std::mutex> lock(shared.mutex);
+                shared.units_failed += units - std::min(pieces, units);
+                continue;
+            }
+            // a single-asset file reports through here (pack pieces already
+            // ticked per blob); the assemble step itself adds no bytes
+            if (pieces == 0)
+            {
+                std::lock_guard<std::mutex> lock(shared.mutex);
+                ++shared.files_done;
+                shared.bytes_done += vfs_install_file_bytes(plan, fi);
+                shared.current_name = file.name;
+                shared.ticked = true;
+            }
+        }
+    };
+    const size_t worker_count = s_params.workers != 0
+                                    ? s_params.workers
+                                    : std::max(1u, std::thread::hardware_concurrency() - 1);
+    {
+        std::vector<std::thread> threads;
+        threads.reserve(worker_count);
+        for (size_t i = 0; i < worker_count; ++i)
+            threads.emplace_back(worker);
+        report();
+        auto last = std::chrono::steady_clock::now();
+        for (;;)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (s_install_cancel)
+                break;
+            bool ticked;
+            size_t done;
+            {
+                std::lock_guard<std::mutex> lock(shared.mutex);
+                ticked = shared.ticked;
+                shared.ticked = false;
+                done = shared.files_done + shared.units_failed;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (ticked && std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count() >= 200)
+            {
+                last = now;
+                report();
+            }
+            if (done >= files_total)
+                break;
+        }
+        for (auto &t : threads)
+            t.join();
+        report();
+    }
+
+    if (s_install_cancel)
+    {
+        LOG_INFO("install: cancelled");
+        return false;
+    }
+
+    if (failures.load() != 0)
+    {
+        LOG_ERROR("install: %zu file(s) failed", failures.load());
+        return false;
+    }
+
+    // 4] commit the new manifest (a failed install keeps the previous plan,
+    // so the next attempt still knows what is installed) and leave streaming
+    // mode: the game plain-maps the real files from here on
+    if (!vfs_plan_save(plan_path, plan))
+    {
+        LOG_ERROR("install: could not persist the plan");
+        return false;
+    }
+    s_plan = plan;
+    s_plan_loaded = true;
+    s_params.enabled = false;
+    // plain-mapped files from here on: seed the case-insensitive index of
+    // the install dir so the game's mixed-case probes (MainMisc.uop) resolve
+    // the manifest's lowercase names - streaming does this through the
+    // managed registry, which install mode does not run
+    fs_case_insensitive_init(s_params.install_dir);
+    report();
+    LOG_INFO(
+        "install: complete (%zu files, %llu MB)",
+        files_total,
+        (unsigned long long)(bytes_total >> 20));
+    return true;
+}
+

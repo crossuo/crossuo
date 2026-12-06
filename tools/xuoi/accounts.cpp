@@ -242,6 +242,10 @@ static void shard_fill_entry(const shard_data &shard, crossuo::entry &e)
     // manual install: no product url, the client keeps its configured default
     if (shard.product_url && shard.product_url[0])
         e.crossuo_producturl = shard.product_url;
+    // data-mode pin: only "install" or "streaming" is written (an empty or
+    // unknown value keeps the client's default, which is install)
+    if (shard.install_mode && shard.install_mode[0])
+        e.crossuo_installmode = shard.install_mode;
 
     // presentation links, only when the shard provides them
     if (shard.web && shard.web[0])
@@ -357,6 +361,7 @@ void account_launch_shard(int shard_index)
     profile.clienttype = entry.crossuo_clienttype;
     profile.crypt = entry.crossuo_crypt;
     profile.product_url = entry.crossuo_producturl;
+    profile.install_mode = entry.crossuo_installmode;
     profile.web = entry.crossuo_shardweb;
     profile.account_page = entry.crossuo_shardaccount;
     profile.other = entry.crossuo_shardother;

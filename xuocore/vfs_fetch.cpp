@@ -7,6 +7,8 @@
 
 #include "vfs_fetch.h"
 
+#include "vfs.h" // vfs_boot_cancelled/vfs_install_cancelled (close-during-boot)
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1126,6 +1128,12 @@ bool vfs_fetch_batch(
         });
         if (s_stop)
             break; // shutdown: abandon the rest, the store keeps what landed
+        // window close during the boot: same abandon-and-unwind contract -
+        // the batch's progress callback flagged the cancel (this loop runs
+        // on the boot thread, the callback runs with the engine mutex held,
+        // so the cancel API itself must not touch the pool)
+        if (vfs_boot_cancelled() || vfs_install_cancelled())
+            break;
         bool advanced = false;
         for (size_t i = 0; i < jobs.size(); ++i)
         {

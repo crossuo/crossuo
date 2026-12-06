@@ -752,12 +752,24 @@ bool CMappedFile::Load(const fs_path &path)
 #endif
     bool result = false;
 
+#if !defined(XUO_EMSC)
+    // install mode (and any manual install on a case-sensitive filesystem):
+    // the data files are plain-mapped, so the game's mixed-case requests
+    // must resolve through the case-insensitive index of the data path
+    // (fs_case_insensitive_init ran at config load) - the aops/uog manifests
+    // ship lowercase names while the game probes stock ones (MainMisc.uop)
+    const fs_path plain_path = fs_insensitive(path);
+    const fs_path &map_path = fs_path_exists(plain_path) ? plain_path : path;
+#else
+    const fs_path &map_path = path;
+#endif
+
     // managed artifacts (streaming install) map with hole pages through the
     // trap - the managed lookup is case-normalized, so a lowercase install
     // answers the game's mixed-case requests even when the literal path is
     // absent; everything else - and everything, when streaming is disabled -
     // maps exactly as before
-    if (fs_path_exists(path) || vfs_enabled())
+    if (fs_path_exists(map_path) || vfs_enabled())
     {
         Unload();
 #if defined(XUO_EMSC)
@@ -842,13 +854,13 @@ bool CMappedFile::Load(const fs_path &path)
             m_Fd = -1;
         }
 #else
-        result = vfs_map_file(path, Start, Size);
+        result = vfs_map_file(map_path, Start, Size);
         SetData(Start, Size);
 #endif
     }
     else
     {
-        Warning(Filesystem, "file not found %s", fs_path_ascii(path));
+        Warning(Filesystem, "file not found %s", fs_path_ascii(map_path));
     }
 
     return result;

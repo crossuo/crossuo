@@ -199,13 +199,15 @@ shard_data shard_by_id(int id)
              s.shard_shardother,
              s.shard_shardcommunity,
              s.shard_producturl.c_str(),
-             s.shard_logintheme.c_str() };
+             s.shard_logintheme.c_str(),
+             s.shard_installmode.c_str() };
 }
 
 } // namespace xuol
 
 #if defined(VALIDATOR)
 
+#include <cctype> // tolower
 #include <external/popts.h>
 using namespace xuol;
 
@@ -340,6 +342,20 @@ int main(int argc, char **argv)
                 "invalid field 'producturl', not a http(s) url: '%s'",
                 entry.shard_producturl.c_str());
             error = true;
+        }
+        // data-mode pin: only the known values pass validation
+        {
+            astr_t mode = entry.shard_installmode;
+            for (auto &c : mode)
+                c = char(tolower(c));
+            if (!mode.empty() && mode != "install" && mode != "streaming")
+            {
+                LOG_ERROR(
+                    "invalid field 'installmode', expected 'install',"
+                    " 'streaming' or empty: '%s'",
+                    entry.shard_installmode.c_str());
+                error = true;
+            }
         }
         if (entry.shard_loginserver.empty())
         {

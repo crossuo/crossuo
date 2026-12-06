@@ -53,15 +53,22 @@
 #include "vfs_stub.h"
 #include <common/logging/logging.h>
 
+// set once a refusal was reported, so a chain that re-enters (the kernel
+// delivers one signal per instruction on Apple silicon, even from the same
+// re-executed access) cannot loop the full dump and cannot "swallow" it.
+// Declared outside the platform branch: the shared reset below clears it on
+// every backend
+static int s_chain_reported = 0;
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 #else
-#if defined(__linux__)
+#if defined(__linux__) && defined(__GLIBC__)
 #include <dlfcn.h>
-#include <execinfo.h> // backtrace + dladdr, Linux only
+#include <execinfo.h> // backtrace + dladdr, glibc only (musl has no execinfo)
 #define VFS_TRAP_HAVE_BACKTRACE 1
 #endif
 #include <fcntl.h>
@@ -1074,11 +1081,6 @@ void trap_dump_panic_to(FILE *out, int sig)
     }
     fflush(out);
 }
-
-// set once the refusal was reported, so a chain that re-enters (the kernel
-// delivers one signal per instruction on Apple silicon, even from the same
-// re-executed access) cannot loop the full dump and cannot "swallow" it
-int s_chain_reported = 0;
 
 void trap_dump_panic(int sig, siginfo_t *info, void *context)
 {

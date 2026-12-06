@@ -307,6 +307,7 @@ apply_result client_apply_shard(const shard_profile &profile)
     shard.clienttype = profile.clienttype;
     shard.crypt = profile.crypt;
     shard.product_url = profile.product_url;
+    shard.install_mode = profile.install_mode;
     shard.web = profile.web;
     shard.account_page = profile.account_page;
     shard.help = profile.help;

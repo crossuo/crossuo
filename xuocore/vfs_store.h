@@ -241,6 +241,20 @@ bool vfs_store_materialize_asset_data(
     uint32_t asset_index,
     const std::vector<uint8_t> &block_bytes);
 
+// install mode: the pack table fingerprint (what UopHeader::Signature holds);
+// exported for the install skip-check (size + fingerprint match = the file is
+// already installed for this plan)
+uint32_t vfs_store_plan_fingerprint(const VfsPlan::VfsFile &file);
+
+// install mode: assembles a complete pack at `path` from whole-blob payloads
+// (one entry per asset, in plan order; holes carry empty vectors and keep
+// their reserved table slot). Blobs may be compressed (asset.ct decides).
+// Same on-disk layout the fetch-driven materializer produces.
+bool vfs_store_install_pack(
+    const fs_path &path,
+    const VfsPlan::VfsFile &file,
+    const std::vector<std::vector<uint8_t>> &blobs);
+
 // assembles the whole pack file for `file_index` in the install dir from the
 // arena's granules (web: the game mmaps packs at init and reads blocks through
 // baked pointers; the arena keeps granules in memory only, so the packs the

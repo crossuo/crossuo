@@ -105,6 +105,12 @@ struct Config
     // (ProductUrl=); not saved back
     bool DataProductUrlSet = false;
 
+    // shard-configured data mode (InstallMode=): "streaming" opts into the
+    // on-demand streaming pipeline; "install" (or the default, empty) uses
+    // the direct full download. Written back only when set
+    astr_t DataInstallMode;
+    bool DataInstallModeSet = false;
+
     // command-line account credentials (--login/--password). Kept here
     // because the web boot order builds the main screen (whose account and
     // password entries CPacketFirstLogin reads) BEFORE ProcessCommandLine
@@ -162,6 +168,7 @@ struct shard_profile
     astr_t clienttype;
     bool crypt = false;
     astr_t product_url; // manifest root (trailing /) or full manifest url
+    astr_t install_mode; // "install" = direct full download ("" = streaming)
     astr_t web, account_page, help, video, credits; // login-screen links
     astr_t other;     // plain community url ("" = none)
     astr_t community; // forum/community page (accepted, launcher-facing)

@@ -353,7 +353,10 @@ void CMainScreen::Load() const
 
 void CMainScreen::Save() const
 {
-    if (DebugRenderScreen())
+    // boot-stage closes (splash/install) route OnDestroy before the screen
+    // is constructed: the entry widgets do not exist yet
+    if (DebugRenderScreen() || m_AutoLogin == nullptr || m_Password == nullptr ||
+        m_Account == nullptr)
     {
         return;
     }

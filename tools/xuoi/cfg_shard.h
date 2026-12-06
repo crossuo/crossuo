@@ -101,6 +101,16 @@ CFG_FIELD(shard, producturl, {}, astr_t)
 //   deduces the product style from the url content
 //   (--streaming-product, xuocore/vfs_source_aops.cpp vfs_aops_product_url)
 
+CFG_FIELD(shard, installmode, {}, astr_t)
+// optional
+// data mode pin: "streaming" makes the client use the on-demand streaming
+// pipeline; "install" (or empty - it is the default) uses the direct full
+// download (a blocking download with splash progress, incremental after
+// the first install). The value is forwarded to crossuo.cfg as InstallMode=.
+// Ignored on the web build
+// format:
+//   <install|streaming>
+
 CFG_FIELD(shard, loginserver, {}, astr_t)
 // required
 // same as crossuo.cfg, classic loginserver for login.cfg

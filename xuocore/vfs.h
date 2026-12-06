@@ -69,6 +69,11 @@ struct vfs_params
     // empty: disabled
     fs_path record_path;
     astr_t record_scenario; // --streaming-record-scenario (default "default")
+    // installation mode (--install, shard config InstallMode=install):
+    // fetch every product file directly to the install dir - no blob store,
+    // no state DB, no traps, no tiers, no background sweep; a full blocking
+    // download with the splash covering every file. Web ignores it.
+    bool full_install = false;
     // granule store backend: the native sparse materializer (default) or
     // the memory arena - web groundwork, where granules live in heap arenas
     // holding decompressed payload bytes instead of materialized files; on a
@@ -138,6 +143,12 @@ void vfs_arena_residency(size_t *out_granules, size_t *out_resident);
 // ---------------------------------------------------------------------------
 
 bool vfs_boot(void (*progress)(float done01, const char *label));
+// cancels a running boot: the in-flight T0 batch is unblocked (vfs_fetch_stop),
+// the blocking tier unwinds through its regular failure path and vfs_boot
+// returns false; vfs_boot_cancelled() tells a user cancel apart from a real
+// failure. Window close during the splash uses this
+void vfs_boot_cancel();
+bool vfs_boot_cancelled();
 
 #if defined(XUO_EMSC)
 // web boot: the boot runs asynchronously (splash keeps rendering); poll
@@ -168,6 +179,34 @@ void vfs_boot_wait();
 // Requires a running boot (repos + engine); false when offline or idle.
 // The caller materializes and verifies afterwards (xuoi --full).
 bool vfs_fetch_all(void (*progress)(float done01, const char *label));
+
+// ---------------------------------------------------------------------------
+// install mode (params.full_install, --install / InstallMode=install):
+// fetches every product file directly into the install dir - no blob store,
+// no state DB, no traps, no tiers, no background sweep. Non-EA products
+// (aops, uog) ship complete files: parallel whole-file downloads written
+// verbatim; EA mft packs reconstruct from their block blobs (the same
+// layout the streaming materializer produces). Incremental: a persisted
+// plan.bin makes every run after the first download only what changed.
+// Orthogonal to streaming: the streaming boot never reads any of this.
+// On success params.enabled flips off, so the game plain-maps the real
+// files (the pre-streaming behavior). Blocking; the progress callback
+// reports file/byte counters and the current file name (splash text).
+// ---------------------------------------------------------------------------
+struct vfs_install_progress
+{
+    const char *file_name = nullptr; // file just completed (may be null)
+    size_t files_done = 0;
+    size_t files_total = 0;
+    uint64_t bytes_done = 0;
+    uint64_t bytes_total = 0;
+};
+bool vfs_install_all(void (*progress)(const vfs_install_progress *progress));
+// cancels a running install: workers stop between pieces (an in-flight
+// download finishes first), the coordinator joins them and returns false;
+// vfs_install_cancelled() tells a user cancel apart from a real failure
+void vfs_install_cancel();
+bool vfs_install_cancelled();
 // stops the fetch engine and the background tier, saves the state DB
 void vfs_shutdown();
 

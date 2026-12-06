@@ -56,6 +56,7 @@ enum
     MSCC_SYSTEM_CHECK_OVERRIDE,
     MSCC_SHARD_NAME,
     MSCC_DATA_PRODUCT_URL,
+    MSCC_DATA_INSTALL_MODE,
     MSCC_SHARD_WEB,
     MSCC_SHARD_ACCOUNT,
     MSCC_SHARD_HELP,
@@ -108,6 +109,7 @@ static const ConfigEntry s_Keys[] = {
     { MSCC_SYSTEM_CHECK_OVERRIDE, "systemcheckoverride" },
     { MSCC_SHARD_NAME, "shardname" },
     { MSCC_DATA_PRODUCT_URL, "producturl" },
+    { MSCC_DATA_INSTALL_MODE, "installmode" },
     { MSCC_SHARD_WEB, "shardweb" },
     { MSCC_SHARD_ACCOUNT, "shardaccount" },
     { MSCC_SHARD_HELP, "shardhelp" },
@@ -630,6 +632,10 @@ bool LoadGlobalConfig()
                     g_Config.DataProductUrl.clear();
                     g_Config.DataProductUrlSet = true;
                     break;
+                case MSCC_DATA_INSTALL_MODE:
+                    g_Config.DataInstallMode.clear();
+                    g_Config.DataInstallModeSet = true;
+                    break;
                 case MSCC_SHARD_WEB:
                     g_Config.ShardWeb.clear();
                     break;
@@ -824,6 +830,15 @@ bool LoadGlobalConfig()
                     g_Config.DataProductUrlSet = true;
                     break;
                 }
+                case MSCC_DATA_INSTALL_MODE:
+                {
+                    // shard data-mode pin: "streaming" opts into the
+                    // on-demand pipeline; "install" (or anything else - it
+                    // is the default) uses the direct full download
+                    g_Config.DataInstallMode = str_lower(str_trim(strings[1]));
+                    g_Config.DataInstallModeSet = true;
+                    break;
+                }
                 case MSCC_SHARD_WEB:
                 {
                     g_Config.ShardWeb = strings[1];
@@ -1000,6 +1015,12 @@ void SaveGlobalConfig(bool launcher_apply)
     if (g_Config.DataProductUrl != XUO_DEFAULT_DATA_PRODUCT_SERVER XUO_DEFAULT_DATA_PRODUCT_PATH)
     {
         fprintf(cfg, "ProductUrl=%s\n", g_Config.DataProductUrl.c_str());
+    }
+    // shard opt-in only: written when the shard set it, so the default
+    // streaming mode stays the default on a fresh config
+    if (g_Config.DataInstallModeSet && !g_Config.DataInstallMode.empty())
+    {
+        fprintf(cfg, "InstallMode=%s\n", g_Config.DataInstallMode.c_str());
     }
     if (g_Config.ShardWeb != XUO_DEFAULT_SHARD_WEB)
     {
@@ -1230,6 +1251,14 @@ bool ApplyShardProfile(const shard_profile &profile)
     {
         g_Config.DataProductUrl = profile.product_url;
         g_Config.DataProductUrlSet = true;
+    }
+    // same contract for the shard's data-mode pin: only a shard that set it
+    // writes it ("streaming" = on-demand pipeline, "install" = direct full
+    // download, which is the default anyway)
+    if (!profile.install_mode.empty())
+    {
+        g_Config.DataInstallMode = str_lower(str_trim(profile.install_mode));
+        g_Config.DataInstallModeSet = true;
     }
 
     // identity/credentials go through ApplyClientProfile for its live-apply
