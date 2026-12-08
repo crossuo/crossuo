@@ -109,6 +109,13 @@ void SetLanguageFromSystemLocale()
 
 void OpenBrowser(const astr_t &url)
 {
+    // the same gate as every other opener: only a plain http(s) link
+    // reaches the OS handler, so no file:/custom scheme can slip through
+    if (!IsSafeWebUrl(url))
+    {
+        Warning(Client, "Refused to open url: %s", url.c_str());
+        return;
+    }
 #if defined(XUO_EMSC)
     if (url.empty())
     {
@@ -276,6 +283,21 @@ void OpenBrowser(const astr_t &url)
         return;
     }
     Info(Client, "Opening url: %s", url.c_str());
+#if defined(XUO_EMSC)
+    // the web build runs inside the page: proxied execution opens the tab
+    // there (the game thread has no window; popup blockers require the
+    // click's user activation)
+    MAIN_THREAD_EM_ASM(
+    {
+        var url = UTF8ToString($0);
+        if (url)
+        {
+            var w = window.open(url, '_blank');
+            if (!w)
+                console.warn('[main] popup blocked:', url);
+        }
+    }, (intptr_t)url.c_str());
+#else
 #if __APPLE__
     const char *const opener = "open";
 #else
@@ -295,6 +317,7 @@ void OpenBrowser(const astr_t &url)
         {
         }
     }
+#endif
 }
 
 #if defined(XUO_EMSC)

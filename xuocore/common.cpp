@@ -9,9 +9,6 @@
 
 #define LOOKUP3_IMPLEMENTATION
 #include <external/lookup3.h>
-#include <cerrno>
-#include <sys/wait.h>
-#include <unistd.h>
 
 bool valid_url(const astr_t &url)
 {
@@ -31,6 +28,10 @@ void open_url(const astr_t &url)
     }
 }
 #else
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+
 void open_url(const astr_t &url)
 {
     // the url reaches the OS as one literal argument, never through a shell;

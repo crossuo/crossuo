@@ -33,6 +33,15 @@ extern po::parser g_cli;
 
 Config g_Config;
 
+// parse scopes: which key groups a config file layer applies (see
+// ParseConfigFile) - global client prefs, shard-scoped state, or both
+enum
+{
+    MSCC_SCOPE_GLOBAL,
+    MSCC_SCOPE_SHARD,
+    MSCC_SCOPE_ALL
+};
+
 enum
 {
     MSCC_NONE,
@@ -125,6 +134,50 @@ static const ConfigEntry s_Keys[] = {
     { MSCC_COUNT, nullptr },
 };
 static_assert(countof(s_Keys) == MSCC_COUNT, "missing config entry");
+
+// shard-scoped keys: everything that identifies a shard or belongs to its
+// session (identity, presentation, credentials, protocol/data overrides).
+// These persist per shard in crossuo-<shard>.cfg instead of the global
+// crossuo.cfg, so shards stay independent of each other regardless of the
+// order they are loaded in and of the keys their profiles carry
+bool IsShardScopedKey(uint32_t key)
+{
+    switch (key)
+    {
+        case MSCC_ACTID:
+        case MSCC_ACTPWD:
+        case MSCC_REMEMBERPWD:
+        case MSCC_AUTOLOGIN:
+        case MSCC_THE_ABYSS:
+        case MSCC_ASMUT:
+        case MSCC_CLIENT_TYPE:
+        case MSCC_IGNORE_RELAY:
+        case MSCC_CUSTOM_PATH:
+        case MSCC_LOGIN_SERVER:
+        case MSCC_CLIENT_VERSION:
+        case MSCC_PROTOCOL_CLIENT_VERSION:
+        case MSCC_USE_CRYPT:
+        case MSCC_USE_VERDATA:
+        case MSCC_LOCALE_OVERRIDE:
+        case MSCC_REPORT_LANGUAGE:
+        case MSCC_SEED_OVERRIDE:
+        case MSCC_SYSTEM_CHECK_OVERRIDE:
+        case MSCC_SHARD_NAME:
+        case MSCC_DATA_PRODUCT_URL:
+        case MSCC_DATA_INSTALL_MODE:
+        case MSCC_SHARD_WEB:
+        case MSCC_SHARD_ACCOUNT:
+        case MSCC_SHARD_HELP:
+        case MSCC_SHARD_VIDEO:
+        case MSCC_SHARD_CREDITS:
+        case MSCC_SHARD_OTHER:
+        case MSCC_SHARD_COMMUNITY:
+        case MSCC_LOGIN_THEME:
+            return true;
+        default:
+            return false;
+    }
+}
 
 static uint32_t GetConfigKey(const astr_t &key)
 {
@@ -596,10 +649,13 @@ size_t ParseByteList(const astr_t &text, uint8_t *out, size_t max)
     return count;
 }
 
-bool LoadGlobalConfig()
+// parse one config file: scope filters which key groups apply
+// (CONFIG_SCOPE_GLOBAL: client-wide keys only; CONFIG_SCOPE_SHARD:
+// shard-scoped keys only; CONFIG_SCOPE_ALL: everything)
+static bool ParseConfigFile(const fs_path &configPath, uint32_t scope)
 {
-    auto cfg = GetConfigFile();
-    Info(Config, "loading global config from: '%s'", fs_path_ascii(cfg));
+    fs_path cfg = configPath;
+    Info(Config, "loading config from: '%s'", fs_path_ascii(cfg));
     if (!fs_path_exists(cfg))
     {
         cfg = fs_path_join(fs_path_current(), cfg);
@@ -618,15 +674,18 @@ bool LoadGlobalConfig()
         // section headers are a noop: the grammar is key-based, a file may
         // carry [crossuo] and/or [Shard] sections (a shards.cfg is directly
         // usable as a crossuo.cfg) and the keys are read regardless
-        if (!strings.empty() && strings[0][0] == '[')
+        if (strings.empty())
             continue;
+        if (strings[0][0] == '[')
+            continue;
+        const auto key = config::GetConfigKey(strings[0]);
         if (strings.size() == 1)
         {
             // the text parser drops empty values, so `key=` arrives as a
             // single token: assign the empty string as-is instead of keeping
             // the default (launcher profiles intentionally overwrite the
             // white-label defaults with shard-specific values)
-            switch (config::GetConfigKey(strings[0]))
+            switch (key)
             {
                 case MSCC_DATA_PRODUCT_URL:
                     g_Config.DataProductUrl.clear();
@@ -663,7 +722,6 @@ bool LoadGlobalConfig()
         }
         if (strings.size() >= 2)
         {
-            const auto key = config::GetConfigKey(strings[0]);
             if (key == MSCC_USE_KEYS)
             {
                 Info(
@@ -886,10 +944,179 @@ bool LoadGlobalConfig()
             }
         }
     }
+    return true;
+}
+
+// the per-shard state file name: crossuo-<shard>.cfg with the shard name
+// lower-cased and underscore runs collapsed, so "UO Realms: Faerham
+// Citadel" becomes crossuo-uo_realms_faerham_citadel.cfg
+static astr_t ShardStateFileName(const astr_t &shard)
+{
+    astr_t name = str_lower(SanitizeShardName(shard));
+    astr_t out;
+    for (const char c : name)
+    {
+        if (c == '_')
+        {
+            if (out.empty() || out.back() != '_')
+            {
+                out += '_';
+            }
+        }
+        else
+        {
+            out += c;
+        }
+    }
+    while (!out.empty() && out.back() == '_')
+    {
+        out.pop_back();
+    }
+    if (!out.empty() && out.front() == '_')
+    {
+        out.erase(0, 1);
+    }
+    if (out.empty())
+    {
+        out = str_lower(SanitizeShardName(shard));
+    }
+    return out;
+}
+
+static fs_path ShardStateFile(const astr_t &shard)
+{
+    return FilePath((astr_t("crossuo-") + ShardStateFileName(shard) + ".cfg").c_str());
+}
+
+// pre-normalization naming: the sanitized name kept its original case and
+// underscore runs ("crossuo-UO_Realms__Faerham_Citadel.cfg"). Older state
+// files are still readable - the shutdown save relocates them under the
+// new name
+static fs_path LegacyShardStateFile(const astr_t &shard)
+{
+    return FilePath((astr_t("crossuo-") + SanitizeShardName(shard) + ".cfg").c_str());
+}
+
+static fs_path GetGlobalConfigFile()
+{
+#if defined(XUO_EMSC)
+    // web: the per-shard state file is the --shard session file (see
+    // GetDefaultConfigFile); the global layer is the shared root config
+    return FilePath(CROSSUO_CONFIG);
+#else
+    const auto local_exe = ExeFilePath(CROSSUO_CONFIG);
+    if (fs_path_exists(local_exe))
+        return local_exe;
+    return FilePath(CROSSUO_CONFIG);
+#endif
+}
+
+// shard-scoped fields back to their defaults: used on a shard switch, so
+// the previous shard's persisted state never bleeds into the new one (a
+// themed shard must not hand its LoginTheme - or its login server,
+// account, versions, links... - to a theme-less shard)
+static void ResetShardScopedState()
+{
+    Config defaults;
+    g_Config.Login = defaults.Login;
+    g_Config.Password = defaults.Password;
+    g_Config.SavePassword = defaults.SavePassword;
+    g_Config.AutoLogin = defaults.AutoLogin;
+    g_Config.CustomPath.clear();
+    g_Config.CustomPathSet = false;
+    g_Config.ServerAddress = defaults.ServerAddress;
+    g_Config.ServerPort = defaults.ServerPort;
+    g_Config.ClientVersionString = defaults.ClientVersionString;
+    g_Config.ClientVersionModified = false;
+    g_Config.ProtocolClientVersionString = defaults.ProtocolClientVersionString;
+    s_Mark.ProtocolVersion = false;
+    g_Config.UseCrypt = defaults.UseCrypt;
+    g_Config.UseVerdata = defaults.UseVerdata;
+    s_Mark.UseVerdata = false;
+    g_Config.ClientFlag = defaults.ClientFlag;
+    s_Mark.ClientFlag = false;
+    g_Config.LocaleOverride.clear();
+    g_Config.LocaleOverrideReport.clear();
+    g_Config.SeedOverride.clear();
+    g_Config.SystemCheckOverride.clear();
+    g_Config.DataProductUrl = defaults.DataProductUrl;
+    g_Config.DataProductUrlSet = false;
+    g_Config.DataInstallMode.clear();
+    g_Config.DataInstallModeSet = false;
+    g_Config.ShardWeb = defaults.ShardWeb;
+    g_Config.ShardAccount = defaults.ShardAccount;
+    g_Config.ShardHelp = defaults.ShardHelp;
+    g_Config.ShardVideo = defaults.ShardVideo;
+    g_Config.ShardCredits = defaults.ShardCredits;
+    g_Config.ShardOther.clear();
+    g_Config.ShardCommunity.clear();
+    g_Config.LoginTheme.clear();
+}
+
+bool LoadGlobalConfig()
+{
+    // layer 1: the global file carries client-wide preferences plus the
+    // last-used shard identity (ShardName=)
+    const auto globalPath = GetGlobalConfigFile();
+    bool exists = ParseConfigFile(globalPath, MSCC_SCOPE_GLOBAL);
+
+    // the active shard: the command line wins over the global pointer
+    astr_t shard = g_Config.ShardName;
+    if (g_cli["shard"].was_set() && !g_cli["shard"].get().string.empty())
+    {
+        shard = g_cli["shard"].get().string;
+    }
+
+    // layer 2: the shard's own state - independent of every other shard,
+    // so a themed shard never bleeds its LoginTheme (or its login server,
+    // account, versions, links...) into the next one
+    fs_path stateFile = ShardStateFile(shard);
+    if (!fs_path_exists(stateFile))
+    {
+        // adopt a pre-normalization state file when one exists
+        const auto legacy = LegacyShardStateFile(shard);
+        if (fs_path_exists(legacy))
+        {
+            stateFile = legacy;
+        }
+    }
+    if (fs_path_exists(stateFile))
+    {
+        ParseConfigFile(stateFile, MSCC_SCOPE_SHARD);
+    }
+    else
+    {
+        // migration bootstrap: a global file written before the shard
+        // split carries the last shard's values inline - honor them for
+        // this boot; the shutdown save relocates them into the shard file
+        ParseConfigFile(globalPath, MSCC_SCOPE_SHARD);
+    }
+
+    // layer 3: an explicit -c/--config profile is authoritative for the
+    // keys it carries (launcher profiles, remote shard configs)
+    if (g_cli["config"].was_set())
+    {
+        ParseConfigFile(GetConfigFile(), MSCC_SCOPE_ALL);
+    }
+
+    // the explicit profile may name a shard other than the boot identity:
+    // that is a shard switch, so the state loaded for the old shard is
+    // dropped (back to defaults) and the new shard's own profile is
+    // re-applied - the surviving shard-scoped values are exactly the new
+    // profile's, never the previous shard's leftovers
+    if (SanitizeShardName(g_Config.ShardName) != SanitizeShardName(shard))
+    {
+        Info(Config, "shard switch: %s -> %s", shard.c_str(), g_Config.ShardName.c_str());
+        ResetShardScopedState();
+        if (g_cli["config"].was_set())
+        {
+            ParseConfigFile(GetConfigFile(), MSCC_SCOPE_ALL);
+        }
+    }
 
     ClientVersionFixup(s_Mark.ProtocolVersion);
     ApplyLanguageSettings();
-    return true;
+    return exists;
 }
 
 // the applied version markers and everything derived from them. Called AFTER
@@ -928,188 +1155,211 @@ void LogClientVersionInfo()
 }
 void SaveGlobalConfig(bool launcher_apply)
 {
-    //a config passed via -c/--config (e.g. a launcher profile) is a normal
-    //read-write config for session saves, EXCEPT once the config changed
-    //live via the embedded launcher: from that point on the session state is
-    //launcher-driven and must never be written back into the profile file -
-    //it lands on the default crossuo.cfg instead (this includes the shutdown
-    //save: without the latch it would re-persist the launcher-picked shard
-    //into the profile, overwriting it). A restart without --config picks the
-    //default file up
-    static bool s_launcher_changed_config = false;
-    if (launcher_apply)
-    {
-        s_launcher_changed_config = true;
-    }
-    // a remote config (--config url / crossuo:// hotlink) is read-only
-    // input: session state lands on the default crossuo.cfg, never in the
-    // fetched cache file
-    const bool config_is_url =
-        g_cli["config"].was_set() && IsConfigUrl(g_cli["config"].get().string);
-    auto cfgPath = ((config_is_url || s_launcher_changed_config) && g_cli["config"].was_set()) ?
-                       GetDefaultConfigFile() :
-                       GetConfigFile();
+    (void)launcher_apply;
+    // the split config contract: the global file keeps client-wide
+    // preferences plus the last-used shard pointer; everything scoped to
+    // the active shard lands in its own crossuo-<shard>.cfg. Neither file
+    // is ever a --config profile (those are read-only inputs): the latch
+    // that used to redirect launcher/url sessions away from the profile
+    // file is gone because the save targets are always client-owned files
 
-    Info(Config, "saving global config to: %s", fs_path_ascii(cfgPath));
-    FILE *cfg = fs_open(cfgPath, FS_WRITE);
-    if (cfg == nullptr)
+    // 1] global file
     {
-        return;
-    }
-
-    fprintf(cfg, "AcctID=%s\n", g_Config.Login.c_str());
-    if (g_Config.SavePassword)
-    {
-        fprintf(cfg, "AcctPassword=%s\n", g_Config.Password.c_str());
-        fprintf(cfg, "RememberAcctPW=yes\n");
-    }
-    else
-    {
-        fprintf(cfg, "AcctPassword=\n");
-        fprintf(cfg, "RememberAcctPW=no\n");
-    }
-
-    fprintf(cfg, "AutoLogin=%s\n", (g_Config.AutoLogin ? "yes" : "no"));
-    fprintf(cfg, "TheAbyss=%s\n", (g_Config.TheAbyss ? "yes" : "no"));
-    fprintf(cfg, "Asmut=%s\n", (g_Config.Asmut ? "yes" : "no"));
-
-    if (s_Mark.ClientFlag)
-    {
-        fprintf(cfg, "ClientType=%s\n", GetClientTypeString(g_Config.ClientFlag));
-    }
-    if (s_Mark.UseVerdata)
-    {
-        fprintf(cfg, "UseVerdata=%s\n", (g_Config.UseVerdata ? "yes" : "no"));
-    }
-
-    if (!g_Config.LocaleOverride.empty())
-    {
-        fprintf(cfg, "Language=%s\n", g_Config.LocaleOverride.c_str());
-    }
-
-    if (!g_Config.LocaleOverrideReport.empty())
-    {
-        fprintf(cfg, "ReportLanguage=%s\n", g_Config.LocaleOverrideReport.c_str());
+        const auto cfgPath = GetGlobalConfigFile();
+        Info(Config, "saving global config to: %s", fs_path_ascii(cfgPath));
+        FILE *cfg = fs_open(cfgPath, FS_WRITE);
+        if (cfg != nullptr)
+        {
+            fprintf(cfg, "ShardName=%s\n", g_Config.ShardName.c_str());
+            fprintf(cfg, "AutoLogin=%s\n", (g_Config.AutoLogin ? "yes" : "no"));
+            if (s_Mark.UseVerdata)
+            {
+                fprintf(cfg, "UseVerdata=%s\n", (g_Config.UseVerdata ? "yes" : "no"));
+            }
+            if (!g_Config.AskUrlHandler)
+            {
+                fprintf(cfg, "AskUrlHandler=no\n");
+            }
+            if (!g_Config.AssistantEnabled)
+            {
+                fprintf(cfg, "Assistant=no\n");
+            }
+            if (g_Config.ClientKeysSet)
+            {
+                fprintf(
+                    cfg,
+                    "Keys=0x%08x,0x%08x,0x%08x,0x%04x\n",
+                    g_Config.Key1,
+                    g_Config.Key2,
+                    g_Config.Key3,
+                    g_Config.Seed);
+            }
+            if (g_Config.ClientVersionModified)
+            {
+                fprintf(cfg, "ClientVersion=%s\n", g_Config.ClientVersionString.c_str());
+            }
+            if (s_Mark.ProtocolVersion)
+            {
+                fprintf(
+                cfg,
+                "ProtocolClientVersion=%s\n",
+                g_Config.ProtocolClientVersionString.c_str());
+            }
+            fflush(cfg);
+            fs_close(cfg);
+        }
+        else
+        {
+            Error(Config, "cannot write global config: %s", fs_path_ascii(cfgPath));
+        }
     }
 
-    if (!g_Config.SeedOverride.empty())
+    // 2] shard state file (the active shard's identity and session data)
     {
-        fprintf(cfg, "SeedOverride=%s\n", g_Config.SeedOverride.c_str());
-    }
+        const auto cfgPath = ShardStateFile(g_Config.ShardName);
+        fs_path_create(fs_path_from(fs_path_ascii(FilePath(""))));
+        Info(Config, "saving shard config to: %s", fs_path_ascii(cfgPath));
+        FILE *cfg = fs_open(cfgPath, FS_WRITE);
+        if (cfg == nullptr)
+        {
+            Error(Config, "cannot write shard config: %s", fs_path_ascii(cfgPath));
+            return;
+        }
 
-    if (!g_Config.SystemCheckOverride.empty())
-    {
-        fprintf(cfg, "SystemCheckOverride=%s\n", g_Config.SystemCheckOverride.c_str());
-    }
+        fprintf(cfg, "AcctID=%s\n", g_Config.Login.c_str());
+        if (g_Config.SavePassword)
+        {
+            fprintf(cfg, "AcctPassword=%s\n", g_Config.Password.c_str());
+            fprintf(cfg, "RememberAcctPW=yes\n");
+        }
+        else
+        {
+            fprintf(cfg, "AcctPassword=\n");
+            fprintf(cfg, "RememberAcctPW=no\n");
+        }
+        fprintf(cfg, "AutoLogin=%s\n", (g_Config.AutoLogin ? "yes" : "no"));
+        fprintf(cfg, "TheAbyss=%s\n", (g_Config.TheAbyss ? "yes" : "no"));
+        fprintf(cfg, "Asmut=%s\n", (g_Config.Asmut ? "yes" : "no"));
 
-    if (!g_Config.ShardName.empty())
-    {
-        fprintf(cfg, "ShardName=%s\n", g_Config.ShardName.c_str());
-    }
-
-    // shard presentation fields are only written when they differ from the
-    // white-label defaults (ShardOther/ShardCommunity when non-empty): baking defaults
-    // into every crossuo.cfg would later fight shard switches driven by
-    // launcher profiles, as a stale baked value would win over the default
-    // of the newly selected shard
-    if (g_Config.DataProductUrl != XUO_DEFAULT_DATA_PRODUCT_SERVER XUO_DEFAULT_DATA_PRODUCT_PATH)
-    {
-        fprintf(cfg, "ProductUrl=%s\n", g_Config.DataProductUrl.c_str());
-    }
-    // shard opt-in only: written when the shard set it, so the default
-    // streaming mode stays the default on a fresh config
-    if (g_Config.DataInstallModeSet && !g_Config.DataInstallMode.empty())
-    {
-        fprintf(cfg, "InstallMode=%s\n", g_Config.DataInstallMode.c_str());
-    }
-    if (g_Config.ShardWeb != XUO_DEFAULT_SHARD_WEB)
-    {
-        fprintf(cfg, "ShardWeb=%s\n", g_Config.ShardWeb.c_str());
-    }
-    if (g_Config.ShardAccount != XUO_DEFAULT_SHARD_ACCOUNT)
-    {
-        fprintf(cfg, "ShardAccount=%s\n", g_Config.ShardAccount.c_str());
-    }
-    if (g_Config.ShardHelp != XUO_DEFAULT_SHARD_HELP)
-    {
-        fprintf(cfg, "ShardHelp=%s\n", g_Config.ShardHelp.c_str());
-    }
-    if (g_Config.ShardVideo != XUO_DEFAULT_SHARD_VIDEO)
-    {
-        fprintf(cfg, "ShardVideo=%s\n", g_Config.ShardVideo.c_str());
-    }
-    if (g_Config.ShardCredits != XUO_DEFAULT_SHARD_CREDITS)
-    {
-        fprintf(cfg, "ShardCredits=%s\n", g_Config.ShardCredits.c_str());
-    }
-    if (!g_Config.ShardOther.empty())
-    {
-        fprintf(cfg, "ShardOther=%s\n", g_Config.ShardOther.c_str());
-    }
-    if (!g_Config.ShardCommunity.empty())
-    {
-        fprintf(cfg, "ShardCommunity=%s\n", g_Config.ShardCommunity.c_str());
-    }
-    // the login theme is shard presentation: written only when set so a shard
-    // switch to a theme-less shard does not inherit a stale one
-    if (!g_Config.LoginTheme.empty())
-    {
-        fprintf(cfg, "LoginTheme=%s\n", g_Config.LoginTheme.c_str());
-    }
-
-    fprintf(cfg, "Crypt=%s\n", (g_Config.UseCrypt ? "yes" : "no"));
-    fprintf(cfg, "IgnoreRelay=%s\n", (g_Config.IgnoreRelay ? "yes" : "no"));
-    if (!g_Config.AskUrlHandler)
-    {
-        fprintf(cfg, "AskUrlHandler=no\n");
-    }
-    if (!g_Config.AssistantEnabled)
-    {
-        fprintf(cfg, "Assistant=no\n");
-    }
-    if (g_Config.ClientKeysSet)
-    {
-        fprintf(
-            cfg,
-            "Keys=0x%08x,0x%08x,0x%08x,0x%04x\n",
-            g_Config.Key1,
-            g_Config.Key2,
-            g_Config.Key3,
-            g_Config.Seed);
-    }
+        if (s_Mark.ClientFlag)
+        {
+            fprintf(cfg, "ClientType=%s\n", GetClientTypeString(g_Config.ClientFlag));
+        }
+        if (s_Mark.UseVerdata)
+        {
+            fprintf(cfg, "UseVerdata=%s\n", (g_Config.UseVerdata ? "yes" : "no"));
+        }
+        if (!g_Config.LocaleOverride.empty())
+        {
+            fprintf(cfg, "Language=%s\n", g_Config.LocaleOverride.c_str());
+        }
+        if (!g_Config.LocaleOverrideReport.empty())
+        {
+            fprintf(cfg, "ReportLanguage=%s\n", g_Config.LocaleOverrideReport.c_str());
+        }
+        if (!g_Config.SeedOverride.empty())
+        {
+            fprintf(cfg, "SeedOverride=%s\n", g_Config.SeedOverride.c_str());
+        }
+        if (!g_Config.SystemCheckOverride.empty())
+        {
+            fprintf(cfg, "SystemCheckOverride=%s\n", g_Config.SystemCheckOverride.c_str());
+        }
+        if (!g_Config.ShardName.empty())
+        {
+            fprintf(cfg, "ShardName=%s\n", g_Config.ShardName.c_str());
+        }
+        // shard presentation fields are only written when they differ from
+        // the white-label defaults (ShardOther/ShardCommunity when
+        // non-empty): baking defaults into every shard config would fight
+        // shard switches driven by launcher profiles
+        if (g_Config.DataProductUrl !=
+            XUO_DEFAULT_DATA_PRODUCT_SERVER XUO_DEFAULT_DATA_PRODUCT_PATH)
+        {
+            fprintf(cfg, "ProductUrl=%s\n", g_Config.DataProductUrl.c_str());
+        }
+        // shard opt-in only: written when the shard set it, so the default
+        // streaming mode stays the default on a fresh config
+        if (g_Config.DataInstallModeSet && !g_Config.DataInstallMode.empty())
+        {
+            fprintf(cfg, "InstallMode=%s\n", g_Config.DataInstallMode.c_str());
+        }
+        if (g_Config.ShardWeb != XUO_DEFAULT_SHARD_WEB)
+        {
+            fprintf(cfg, "ShardWeb=%s\n", g_Config.ShardWeb.c_str());
+        }
+        if (g_Config.ShardAccount != XUO_DEFAULT_SHARD_ACCOUNT)
+        {
+            fprintf(cfg, "ShardAccount=%s\n", g_Config.ShardAccount.c_str());
+        }
+        if (g_Config.ShardHelp != XUO_DEFAULT_SHARD_HELP)
+        {
+            fprintf(cfg, "ShardHelp=%s\n", g_Config.ShardHelp.c_str());
+        }
+        if (g_Config.ShardVideo != XUO_DEFAULT_SHARD_VIDEO)
+        {
+            fprintf(cfg, "ShardVideo=%s\n", g_Config.ShardVideo.c_str());
+        }
+        if (g_Config.ShardCredits != XUO_DEFAULT_SHARD_CREDITS)
+        {
+            fprintf(cfg, "ShardCredits=%s\n", g_Config.ShardCredits.c_str());
+        }
+        if (!g_Config.ShardOther.empty())
+        {
+            fprintf(cfg, "ShardOther=%s\n", g_Config.ShardOther.c_str());
+        }
+        if (!g_Config.ShardCommunity.empty())
+        {
+            fprintf(cfg, "ShardCommunity=%s\n", g_Config.ShardCommunity.c_str());
+        }
+        // the login theme is shard presentation: written only when set, and
+        // only into THIS shard's file, so a theme-less shard never inherits
+        // a stale one regardless of load order
+        if (!g_Config.LoginTheme.empty())
+        {
+            fprintf(cfg, "LoginTheme=%s\n", g_Config.LoginTheme.c_str());
+        }
+        fprintf(cfg, "Crypt=%s\n", (g_Config.UseCrypt ? "yes" : "no"));
+        fprintf(cfg, "IgnoreRelay=%s\n", (g_Config.IgnoreRelay ? "yes" : "no"));
 
 #if !defined(XUO_EMSC)
-    // Streaming boots derive the data location from the shard name every
-    // session, so the path is never persisted: a stale CustomPath pointing
-    // at a deleted streamed install would bypass the streaming path on the
-    // next launch (broken client / crash). Only a non-streaming session
-    // (a real, player-managed install directory) saves it.
-    if (!g_Config.StreamingMode && !fs_path_equal(g_UOPath, g_ExePath))
-    {
-        fprintf(cfg, "CustomPath=%s\n", fs_path_ascii(g_UOPath));
-    }
+        // Streaming boots derive the data location from the shard name every
+        // session, so the path is never persisted: a stale CustomPath pointing
+        // at a deleted streamed install would bypass the streaming path on the
+        // next launch (broken client / crash). Only a non-streaming session
+        // (a real, player-managed install directory) saves it.
+        if (!g_Config.StreamingMode && !fs_path_equal(g_UOPath, g_ExePath))
+        {
+            fprintf(cfg, "CustomPath=%s\n", fs_path_ascii(g_UOPath));
+        }
 #endif
-    // web: g_UOPath is the streaming VFS root of THIS session - it differs
-    // from g_ExePath by construction and baking it as a CustomPath would
-    // flip the next boot's streaming decision off (no local install exists
-    // to fall back to)
 
-    if (!g_Config.ServerAddress.empty())
-    {
-        fprintf(cfg, "LoginServer=%s,%d\n", g_Config.ServerAddress.c_str(), g_Config.ServerPort);
-    }
+        if (!g_Config.ServerAddress.empty())
+        {
+            fprintf(
+                cfg, "LoginServer=%s,%d\n", g_Config.ServerAddress.c_str(), g_Config.ServerPort);
+        }
+        if (g_Config.ClientVersionModified)
+        {
+            fprintf(cfg, "ClientVersion=%s\n", g_Config.ClientVersionString.c_str());
+        }
+        if (s_Mark.ProtocolVersion)
+        {
+            fprintf(
+                cfg, "ProtocolClientVersion=%s\n", g_Config.ProtocolClientVersionString.c_str());
+        }
+        fflush(cfg);
+        fs_close(cfg);
 
-    if (g_Config.ClientVersionModified)
-    {
-        fprintf(cfg, "ClientVersion=%s\n", g_Config.ClientVersionString.c_str());
+        // a relocated pre-normalization state file has been superseded:
+        // leaving it behind would resurrect stale state if the new file
+        // is ever removed
+        const auto legacy = LegacyShardStateFile(g_Config.ShardName);
+        if (!fs_path_equal(legacy, cfgPath) && fs_path_exists(legacy))
+        {
+            fs_del(legacy);
+        }
     }
-
-    if (s_Mark.ProtocolVersion)
-    {
-        fprintf(cfg, "ProtocolClientVersion=%s\n", g_Config.ProtocolClientVersionString.c_str());
-    }
-    fflush(cfg);
-    fs_close(cfg);
 }
 
 bool ApplyClientProfile(

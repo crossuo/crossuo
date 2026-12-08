@@ -366,7 +366,9 @@ int s_chain_page_state = -1;
 uint32_t s_chain_pending = 0;
 uint8_t s_chain_stuck = 0;
 uint8_t s_chain_flags = 0; // 1: sealed, 2: zombie, 4: traps enabled
+#if defined(VFS_TRAP_HAVE_BACKTRACE)
 void *s_chain_frames[4] = {};
+#endif
 int s_chain_frame_count = 0;
 
 void trap_record_chain(const char *reason, const uint8_t *addr, const vfs_trap_mapping *m)
@@ -1076,8 +1078,10 @@ void trap_dump_panic_to(FILE *out, int sig)
                                                 (const char *)info.dli_saddr));
             continue;
         }
-#endif
+        // backtrace builds only: without VFS_TRAP_HAVE_BACKTRACE the
+        // frames array does not exist and the chain loop never runs
         fprintf(out, "  #%d %p\n", i, s_chain_frames[i]);
+#endif
     }
     fflush(out);
 }
@@ -1231,7 +1235,9 @@ void vfs_trap_report_and_reset()
     __atomic_store_n(&s_chain_reported, 0, __ATOMIC_RELAXED);
 }
 
+#if !defined(_WIN32)
 static void trap_shutdown_dispatch_forward(void);
+#endif
 
 } // namespace
 
