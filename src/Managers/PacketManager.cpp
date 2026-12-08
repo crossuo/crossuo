@@ -7,6 +7,7 @@
 #include "../Renderer/RenderShader.h" // g_ColorizerShader and friends
 #include "Globals.h"
 #include "GumpManager.h"
+#include "../Gumps/GumpOpenUrlConfirm.h"
 #include "ConfigManager.h"
 #include "CustomHousesManager.h"
 #include "ClilocManager.h"
@@ -4304,7 +4305,14 @@ PACKET_HANDLER(ConfirmWalk)
 
 PACKET_HANDLER(OpenUrl)
 {
-    g_Game.GoToWebLink(ReadString());
+    // the shard never drives the OS url handler on its own: show the url and
+    // let the player decide (the gump auto-ignores after 60 seconds)
+    const astr_t url = ReadString();
+    Info(Client, "Shard url request: %s", url.c_str());
+    // a pending confirm is replaced, so a second request is not swallowed by
+    // AddGump's (type, serial) dedup
+    g_GumpManager.CloseGump(0, 0, GT_OPEN_URL_CONFIRM);
+    g_GumpManager.AddGump(new CGumpOpenUrlConfirm(url));
 }
 
 PACKET_HANDLER(Target)

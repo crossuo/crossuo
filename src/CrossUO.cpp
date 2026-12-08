@@ -11,6 +11,7 @@
 #endif
 
 #include <common/str.h>
+#include "UrlSafety.h"
 #include "SDL_wrapper.h"
 #if defined(XUO_ASSISTANT)
 #include "AssistantWindow.h"
@@ -3383,20 +3384,15 @@ void CGame::GoToWebLink(const astr_t &url)
 {
     if (url.length() != 0u)
     {
-        std::size_t found = url.find("http://");
-        if (found == astr_t::npos)
+        // scheme validation + normalization live in UrlSafety.h (tested in
+        // tests/url): a non-web scheme is refused, schemeless becomes http://
+        const auto link = WebLinkFromInput(url);
+        if (link.empty())
         {
-            found = url.find("https://");
+            Warning(Client, "Refused to open link: %s", url.c_str());
+            return;
         }
-        const astr_t header = "http://";
-        if (found != astr_t::npos)
-        {
-            Platform::OpenBrowser(url.c_str());
-        }
-        else
-        {
-            Platform::OpenBrowser((header + url).c_str());
-        }
+        Platform::OpenBrowser(link);
     }
 }
 

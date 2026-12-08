@@ -115,6 +115,7 @@ set(gumps_src
   Gumps/GumpMenu.cpp
   Gumps/GumpMinimap.cpp
   Gumps/GumpNotify.cpp
+  Gumps/GumpOpenUrlConfirm.cpp
   Gumps/GumpOptions.cpp
   Gumps/GumpPaperdoll.cpp
   Gumps/GumpPartyManifest.cpp

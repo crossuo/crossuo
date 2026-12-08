@@ -341,6 +341,7 @@ enum GUMP_TYPE
     GT_MENUBAR,               // Gump menu bar 90%
     GT_BUFF,                  // Gump buffs 100%
     GT_CHAT,                  // Gump chat 0%
+    GT_OPEN_URL_CONFIRM,    // Shard url confirmation gump (auto-ignore timeout)
     GT_BULLETIN_BOARD,        // Gump message boards 100%
     GT_BULLETIN_BOARD_ITEM,   // Item Board Bulletin 100%
     GT_WORLD_MAP,             // Hamp World Maps 100%

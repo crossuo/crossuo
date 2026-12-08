@@ -9,6 +9,9 @@
 
 #define LOOKUP3_IMPLEMENTATION
 #include <external/lookup3.h>
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
 
 bool valid_url(const astr_t &url)
 {
@@ -21,19 +24,38 @@ bool valid_url(const astr_t &url)
 
 void open_url(const astr_t &url)
 {
-    assert(valid_url(url) && "invalid url format");
-    ShellExecuteA(0, "Open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // only http(s) links reach the OS url handler
+    if (valid_url(url))
+    {
+        ShellExecuteA(0, "Open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 #else
 void open_url(const astr_t &url)
 {
+    // the url reaches the OS as one literal argument, never through a shell;
+    // only http(s) links are accepted
+    if (!valid_url(url))
+    {
+        return;
+    }
 #if defined(XUO_OSX)
-#define OPEN_CMD "open "
+    const char *const opener = "open";
 #else
-#define OPEN_CMD "xdg-open "
+    const char *const opener = "xdg-open";
 #endif
-    assert(valid_url(url) && "invalid url format");
-    auto cmd = astr_t(OPEN_CMD) + url;
-    system(cmd.c_str());
+    const pid_t pid = fork();
+    if (pid == 0)
+    {
+        execlp(opener, opener, url.c_str(), (char *)nullptr);
+        _exit(127);
+    }
+    if (pid > 0)
+    {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        {
+        }
+    }
 }
 #endif

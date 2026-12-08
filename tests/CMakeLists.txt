@@ -3,3 +3,5 @@
 
 # tests
 add_subdirectory(vfs)
+
+add_subdirectory(url)

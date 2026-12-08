@@ -3,11 +3,17 @@
 
 #include "Platform.h"
 #include <cstring>
+#if !defined(XUO_EMSC) && !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 #if defined(XUO_EMSC)
 #include <emscripten.h>
 #endif
 #include "Globals.h"
+#include "UrlSafety.h"
 #include <common/logging/logging.h>
 #include <common/fs.h>
 #include <common/str.h>
@@ -19,6 +25,26 @@
 
 namespace Platform
 {
+// only a plain web link reaches the OS url handler: the scheme must be
+// http(s) at the very start and the string must carry no whitespace or
+// control character, so no file:/custom scheme can hide in a query string
+static bool IsSafeWebUrl(const astr_t &url)
+{
+    const astr_t lo = str_lower(url);
+    if (lo.rfind("http://", 0) != 0 && lo.rfind("https://", 0) != 0)
+    {
+        return false;
+    }
+    for (const char c : url)
+    {
+        if ((unsigned char)c < 0x21 || (unsigned char)c == 0x7f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 #if _WIN32
 
 // FIXME: Add support to all Langcode.iff codes.
@@ -190,6 +216,7 @@ bool RegisterUrlScheme()
 
 #include <stdlib.h>
 #include <unistd.h>
+#include <cerrno>
 
 void SetLanguageFromSystemLocale()
 {
@@ -240,16 +267,34 @@ void SetLanguageFromSystemLocale()
     Info(Client, "locale: %s", g_Language.c_str());
 }
 
+
 void OpenBrowser(const astr_t &url)
 {
+    if (!IsSafeWebUrl(url))
+    {
+        Warning(Client, "Refused to open url: %s", url.c_str());
+        return;
+    }
+    Info(Client, "Opening url: %s", url.c_str());
 #if __APPLE__
-#define OPEN_CMD "open "
+    const char *const opener = "open";
 #else
-#define OPEN_CMD "xdg-open "
+    const char *const opener = "xdg-open";
 #endif
-
-    auto cmd = astr_t(OPEN_CMD) + url;
-    system(cmd.c_str()); // crossuo adds http in the url, we're a bit safer.
+    // the url is passed as one literal argument, never through a shell
+    const pid_t pid = fork();
+    if (pid == 0)
+    {
+        execlp(opener, opener, url.c_str(), (char *)nullptr);
+        _exit(127);
+    }
+    if (pid > 0)
+    {
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        {
+        }
+    }
 }
 
 #if defined(XUO_EMSC)
@@ -266,6 +311,8 @@ bool RegisterUrlScheme()
 }
 #elif __APPLE__
 #include <mach-o/dyld.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // scheme registration on macOS is owned by the application bundle's
 // Info.plist (CFBundleURLTypes); LaunchServices picks it up when the bundle
@@ -334,11 +381,22 @@ bool RegisterUrlScheme()
             " not possible (add CFBundleURLTypes to Info.plist)");
         return false;
     }
-    const auto cmd = "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
-                     "LaunchServices.framework/Support/lsregister -f \"" +
-                     bundle + "\"";
-    const int code = system(cmd.c_str());
-    return code == 0 && IsUrlSchemeRegistered();
+    // the bundle path is passed as one literal argument, never through a shell
+    static const char *const lsregister =
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+        "LaunchServices.framework/Support/lsregister";
+    const pid_t pid = fork();
+    if (pid == 0)
+    {
+        execl(lsregister, lsregister, "-f", bundle.c_str(), (char *)nullptr);
+        _exit(127);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) < 0)
+    {
+        return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && IsUrlSchemeRegistered();
 }
 #else // Linux
 
@@ -394,13 +452,18 @@ bool RegisterUrlScheme()
     {
         return false;
     }
-    // shell-quote the executable path (spaces are legal in paths)
-    auto quoted = exe;
-    const bool quote = exe.find(' ') != astr_t::npos;
-    if (quote)
+    // Exec= is not a shell line: per the Desktop Entry spec only the
+    // reserved characters are escaped inside double quotes
+    astr_t quoted = "\"";
+    for (const char c : exe)
     {
-        quoted = "\"" + exe + "\"";
+        if (c == '\\' || c == '`' || c == '$' || c == '"')
+        {
+            quoted += '\\';
+        }
+        quoted += c;
     }
+    quoted += "\"";
 
     const auto dir = file.substr(0, file.rfind('/'));
     fs_path_create(fs_path_from(dir));
