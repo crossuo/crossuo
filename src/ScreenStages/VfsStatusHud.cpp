@@ -10,16 +10,19 @@
 
 #include "VfsStatusHud.h"
 
+#include <cmath>
 #include <cstdint>
 #include <stdio.h>
 #include <string.h>
 
+#include <external/gfx/glctx.h>
 #include <xuocore/vfs.h>
 #include <xuocore/vfs_fetch.h>
 
 #include "../GameWindow.h"
 #include "../Globals.h"
 #include "../Managers/FontsManager.h"
+#include "../Renderer/RenderAPI.h"
 
 namespace
 {
@@ -27,9 +30,56 @@ constexpr uint8_t VFS_HUD_FONT = 3;
 constexpr uint16_t VFS_HUD_COLOR = 0x0386;         // restful blue-gray
 constexpr uint16_t VFS_HUD_COLOR_WARN = 0x0034;    // placeholders in use
 constexpr uint16_t VFS_HUD_COLOR_OFFLINE = 0x0028; // offline badge
+constexpr uint16_t VFS_HUD_COLOR_STREAM = 0x0021;  // streaming: red, pulsing
 constexpr int VFS_HUD_MARGIN = 6;
-constexpr int VFS_HUD_REFRESH_MS = 250; // stats poll period
-constexpr int VFS_HUD_IDLE_MS = 2000;   // fade-out delay after activity
+constexpr int VFS_HUD_REFRESH_MS = 250;   // stats poll period
+constexpr int VFS_HUD_IDLE_MS = 2000;     // fade-out delay after activity
+constexpr int VFS_HUD_PULSE_MS = 900;     // streaming pulse period
+constexpr float VFS_HUD_PULSE_MIN = 0.3f; // pulse alpha floor (bright at 1.0)
+
+// the font texture pixel order (mirrors CFontsManager's context-cached
+// choice: desktop GL samples packed BGRA with alpha in the LOW byte, ES
+// plain RGBA with alpha in the HIGH byte)
+bool vfs_hud_font_rgba()
+{
+    static const bool es = glctx_caps_get()->is_es;
+    return es;
+}
+
+// draws `text` in `color` with a scaled alpha (0..1): the glyph texture is
+// regenerated per frame anyway (DrawA does the same), so only the alpha byte
+// of each pixel is rewritten before upload
+void vfs_hud_draw_faded(
+    uint8_t font, const char *text, uint16_t color, int x, int y, float alpha)
+{
+    CTextSprite *th = g_FontManager.AllocateTextSprite();
+    auto pixels = g_FontManager.GeneratePixelsA(font, *th, text, color, 0, TS_LEFT, 0);
+    if (pixels.empty())
+        return;
+    const uint8_t alphaByte = uint8_t(alpha * 255.0f + 0.5f);
+    for (auto &px : pixels)
+    {
+        if (px == 0u)
+            continue;
+        if (vfs_hud_font_rgba())
+        {
+            px = (px & 0x00FFFFFFu) | (uint32_t(alphaByte) << 24);
+        }
+        else
+        {
+            px = (px & 0xFFFFFF00u) | uint32_t(alphaByte);
+        }
+    }
+    th->Init(th->Width, th->Height, pixels.data(), true);
+    // blend is opt-in per draw in this renderer: without it the texture
+    // alpha is ignored and the fade would not show
+    RenderAdd_SetBlend(
+        g_renderCmdList,
+        BlendStateCmd{ BlendFactor::BlendFactor_SrcAlpha,
+                       BlendFactor::BlendFactor_OneMinusSrcAlpha });
+    th->Draw(x, y);
+    RenderAdd_DisableBlend(g_renderCmdList);
+}
 
 // human-readable byte count ("1.2 MB"); small fixed buffer, called at the
 // poll period only
@@ -121,8 +171,10 @@ void CVfsStatusHud::Draw()
     }
 
     // the most urgent state colors the whole line: placeholders in use, then
-    // the offline badge, then the restful streaming color
+    // the offline badge, then the streaming line - which pulses red so it
+    // is impossible to miss mid-game
     uint16_t color = VFS_HUD_COLOR;
+    bool pulse = false;
     if (placeholders)
     {
         color = VFS_HUD_COLOR_WARN;
@@ -131,9 +183,23 @@ void CVfsStatusHud::Draw()
     {
         color = VFS_HUD_COLOR_OFFLINE;
     }
+    else
+    {
+        color = VFS_HUD_COLOR_STREAM;
+        pulse = true;
+    }
 
     const int width = g_FontManager.GetWidthA(VFS_HUD_FONT, text);
     const auto size = g_GameWindow.GetSize();
-    g_FontManager.DrawA(
-        VFS_HUD_FONT, text, color, size.Width - width - VFS_HUD_MARGIN, VFS_HUD_MARGIN);
+    const int x = size.Width - width - VFS_HUD_MARGIN;
+    if (!pulse)
+    {
+        g_FontManager.DrawA(VFS_HUD_FONT, text, color, x, VFS_HUD_MARGIN);
+        return;
+    }
+    // ~1.1 Hz sine fade between the alpha floor and full brightness
+    const float phase = float(now % uint64_t(VFS_HUD_PULSE_MS)) / float(VFS_HUD_PULSE_MS);
+    const float alpha =
+        VFS_HUD_PULSE_MIN + (1.0f - VFS_HUD_PULSE_MIN) * (0.5f - 0.5f * cosf(phase * 6.2831853f));
+    vfs_hud_draw_faded(VFS_HUD_FONT, text, color, x, VFS_HUD_MARGIN, alpha);
 }
