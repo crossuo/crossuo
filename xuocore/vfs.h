@@ -192,6 +192,17 @@ bool vfs_fetch_all(void (*progress)(float done01, const char *label));
 // On success params.enabled flips off, so the game plain-maps the real
 // files (the pre-streaming behavior). Blocking; the progress callback
 // reports file/byte counters and the current file name (splash text).
+//
+// HYBRID (EA mft manifests only): the install fetches only the whole files
+// (everything the manifest ships as a single blob) - EA packs are per-block
+// blob downloads, which would gate the splash behind the full EA data.
+// After the whole files land it persists the plan, seeds the streaming
+// state db (installed files = fetched, packs pending) and returns with
+// params.enabled STILL ON: the caller then runs the streaming boot, which
+// reuses the persisted plan, blocks only on the packs' boot-critical tier
+// and fills everything else on demand (traps + background sweep) - the
+// login screen unblocks while the packs fill. The install dir keeps its
+// cache/state marks, so later launches stay in streaming mode.
 // ---------------------------------------------------------------------------
 struct vfs_install_progress
 {

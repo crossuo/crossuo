@@ -175,6 +175,99 @@ VFS_TEST(fetch_http_end_to_end)
     test_server_stop(srv);
 }
 
+// hybrid install (EA manifest): the whole files install in the blocking
+// phase, the pack stays out (its blocks are per-blob downloads); streaming
+// stays enabled, the handoff boot reuses the persisted plan and the seeded
+// state so no installed whole file is requested again, and the pack fills
+// on demand (T0 blocking, the rest by the background sweep)
+VFS_TEST(install_hybrid_ea_whole_files_then_streaming)
+{
+    test_vfs_shutdown guard;
+    test_product_data prod;
+    prod.pack_name = "MainMisc.uop";
+    prod.first_part_ph = 0x9612dc85; // part 0 becomes the T0 (Strings) asset
+    prod.first_part_sh = 0x00e53aa2;
+    prod.extra_valid_loose.push_back({ "unifont1.mul", 1, 1024 }); // T1 static set
+    TEST_CHECK(test_build_product(prod, "hybrid_install"));
+
+    test_server srv;
+    TEST_CHECK(test_server_start(srv, prod.root, false));
+    TEST_CHECK(test_product_patch_repos(
+        prod, test_server_url(srv, "/blobs/"), test_server_url(srv, "/blobs/")));
+
+    vfs_params params = test_fetch_params(prod, srv);
+    params.full_install = true;
+    vfs_set_params(params);
+    TEST_CHECK_MSG(vfs_install_all(nullptr), "hybrid install phase failed");
+
+    // streaming stayed enabled: the caller runs the handoff boot next
+    TEST_CHECK_MSG(vfs_enabled(), "the hybrid install must keep streaming enabled");
+
+    // whole files on disk, byte-exact; the pack was not touched (no
+    // skeleton yet - the streaming boot prepares it)
+    std::vector<uint8_t> bytes;
+    const auto tiledata = fs_path_join(params.install_dir, "tiledata.mul");
+    TEST_CHECK_MSG(
+        test_read_file(tiledata, bytes) && bytes == prod.loose[0].payload,
+        "tiledata.mul not installed byte-exact");
+    TEST_CHECK_MSG(!fs_path_exists(fs_path_join(params.install_dir, "MainMisc.uop")),
+                   "the pack must stay out of the hybrid install phase");
+
+    const uint64_t tile_hits_after_install =
+        test_server_hits(srv, ("/blobs/" + prod.loose[0].blob_rel).c_str());
+
+    // handoff boot: the seeded state lines up with the persisted plan, the
+    // T0 pack asset blocks, boot_wait converges the rest (sweep)
+    TEST_CHECK_MSG(vfs_boot(nullptr), "handoff boot failed");
+    vfs_boot_wait();
+
+    // the installed whole files were never re-requested
+    TEST_CHECK_MSG(
+        test_server_hits(srv, ("/blobs/" + prod.loose[0].blob_rel).c_str()) ==
+            tile_hits_after_install,
+        "the hybrid handoff re-downloaded an installed whole file");
+
+    // and the pack content verifies through the production path: the T0
+    // block materialized during the boot, the T2 block by the sweep
+    {
+        fetch_log_mute mute;
+        CUopMappedFile pack;
+        TEST_CHECK_MSG(test_load_pack(params, "MainMisc.uop", pack), "UopLoadFile failed");
+        const auto *entry = pack.GetAsset(prod.parts[0].uop_hash());
+        TEST_CHECK_MSG(entry != nullptr, "the T0 block is not materialized");
+        TEST_CHECK(pack.GetData(entry) == prod.parts[0].payload);
+        pack.Unload();
+
+        CUopMappedFile reloaded;
+        TEST_CHECK_MSG(test_load_pack(params, "MainMisc.uop", reloaded), "pack reload failed");
+        const auto *streamed = reloaded.GetAsset(prod.parts[1].uop_hash());
+        TEST_CHECK_MSG(streamed != nullptr, "the T2 block was not streamed by the sweep");
+        TEST_CHECK(reloaded.GetData(streamed) == prod.parts[1].payload);
+        reloaded.Unload();
+    }
+
+    // relaunch parity: the install dir now carries cache/state marks, so the
+    // launcher keeps streaming on the next run. The boot reuses the
+    // persisted plan and the seeded/fetched states: no blob re-downloads
+    // (only the cached product manifest refreshes)
+    vfs_shutdown();
+    const uint64_t tile_hits_before_relaunch =
+        test_server_hits(srv, ("/blobs/" + prod.loose[0].blob_rel).c_str());
+    const uint64_t pack_hits_before_relaunch =
+        test_server_hits(srv, ("/blobs/" + prod.parts[0].blob_rel).c_str());
+    TEST_CHECK_MSG(vfs_boot(nullptr), "relaunch boot failed");
+    vfs_boot_wait();
+    TEST_CHECK_MSG(
+        test_server_hits(srv, ("/blobs/" + prod.loose[0].blob_rel).c_str()) ==
+                tile_hits_before_relaunch &&
+            test_server_hits(srv, ("/blobs/" + prod.parts[0].blob_rel).c_str()) ==
+                pack_hits_before_relaunch,
+        "the relaunch re-downloaded installed data");
+
+    vfs_shutdown();
+    test_server_stop(srv);
+}
+
 // downloads are whole-blob GETs (pack parts and loose files alike), so a
 // server without Range support behaves identically; documented contract for
 // the range-streaming fallback (whole-file GET + per-range stub fill)

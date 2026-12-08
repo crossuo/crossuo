@@ -289,6 +289,18 @@ bool vfs_manifest_build(const vfs_manifest_params &params, VfsPlan &out_plan)
     return res == mft_ok;
 }
 
+// EA product sniff: anything that is not a uog json or an aops patchlist is
+// the MythicMFT XML tree (the same dispatch vfs_manifest_build uses, so both
+// agree on the format)
+bool vfs_manifest_product_is_ea(const fs_path &product_file)
+{
+    std::vector<uint8_t> data;
+    if (!fs_file_read(fs_path_ascii(product_file), data) || data.empty())
+        return false;
+    return !vfs_uog_sniff_manifest(data.data(), data.size()) &&
+           !vfs_aops_sniff_patchlist(data.data(), data.size());
+}
+
 // ---------------------------------------------------------------------------
 // plan diff
 // ---------------------------------------------------------------------------

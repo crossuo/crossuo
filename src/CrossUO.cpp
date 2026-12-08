@@ -448,6 +448,11 @@ bool CGame::InstallContinue()
     // splash covers the whole install: "Downloading <file>... N/F files,
     // X/Y MB". On success vfs flips streaming off and the game plain-maps
     // the installed files, exactly like a manual data path.
+    // HYBRID (EA manifest only): the install fetches the whole files and
+    // hands the uop packs over to the streaming boot below - the packs are
+    // per-block blob downloads, so blocking the splash on them would gate
+    // the login screen behind the full EA data download. Streaming stays
+    // enabled after the install: the branch below runs for it.
     if (vfs_enabled() && vfs_get_params().full_install)
     {
         const bool ok = vfs_install_all([](const vfs_install_progress *p) {
@@ -500,11 +505,23 @@ bool CGame::InstallContinue()
             return false;
         }
         Splash_SetProgressText("");
-        Info(Client, "install complete");
-    }
-    else
-#endif
         if (vfs_enabled())
+        {
+            // hybrid handoff: whole files installed, packs stream on demand
+            // (streaming was not disabled) - the boot below continues on the
+            // same splash
+            Info(Client, "install complete: whole files on disk, packs stream on demand");
+        }
+        else
+        {
+            Info(Client, "install complete");
+        }
+    }
+#endif
+    // streaming boot: pure streaming mode, or the hybrid install's pack
+    // handoff (EA manifest: streaming stayed enabled). A completed full
+    // install disabled streaming, so it skips this branch
+    if (vfs_enabled())
     {
         const bool ok = vfs_boot([](float done01, const char *label) {
             if (Splash_QuitRequested())

@@ -2798,8 +2798,16 @@ static void vfs_boot_collect(
             item.name = vfs_asset_is_loose(asset) ? asset.name : file.name;
             if (items && gi < s_states.size() && (include_fetched || s_states[gi] != vfs_fetched))
                 items->push_back(item);
-            if (fetch_list && !fs_path_exists(fs_path_join(s_params.blobs_dir, asset.blob)))
+            // the fetch list serves the materialize pass: an asset whose
+            // bytes are already materialized (hybrid install seeding, or a
+            // fetched asset whose cached blob was dropped) needs no blob
+            // re-download - materialize skips it through its fetched state
+            if (
+                fetch_list && gi < s_states.size() && s_states[gi] != vfs_fetched &&
+                !fs_path_exists(fs_path_join(s_params.blobs_dir, asset.blob)))
+            {
                 fetch_list->push_back(item);
+            }
         }
     }
 }
@@ -5150,6 +5158,18 @@ bool vfs_install_all(void (*progress)(const vfs_install_progress *progress))
     // The size+fingerprint skip handles serial-identical boots and delta
     // updates alike; diff-affected files always reinstall (covers a content
     // change that keeps the layout fingerprint)
+    //
+    // hybrid (EA manifest): the packs stay OUT of phase 1 entirely - EA
+    // packs reconstruct from one blob per block, which is the slow download
+    // the splash must not gate on. Once only pack assets are missing, the
+    // install hands over to streaming (see the success path below): the
+    // login screen unblocks and the packs fill on demand
+    const bool ea_product = vfs_manifest_product_is_ea(s_params.product_file);
+    if (ea_product)
+    {
+        LOG_INFO("install: EA manifest - hybrid install (whole files first, packs stream)");
+    }
+
     std::set<uint32_t> changed_files;
     for (const auto &item : diff.changed)
         changed_files.insert(item.file_index);
@@ -5165,6 +5185,8 @@ bool vfs_install_all(void (*progress)(const vfs_install_progress *progress))
         const auto &file = plan.files[fi];
         if (file.streamable)
             continue; // subset-retained metadata: stream-lane bytes only
+        if (ea_product && file.is_uop)
+            continue; // hybrid: packs are the streaming phase's work
         files_total += vfs_install_file_units(plan, fi);
         bytes_total += vfs_install_file_bytes(plan, fi);
         const bool present =
@@ -5187,7 +5209,7 @@ bool vfs_install_all(void (*progress)(const vfs_install_progress *progress))
         for (size_t fi = 0; fi < plan.files.size(); ++fi)
         {
             const auto &file = plan.files[fi];
-            if (file.streamable || needs[fi])
+            if (file.streamable || (ea_product && file.is_uop) || needs[fi])
                 continue;
             // already on disk: its units and transfer bytes count as done
             shared.files_done += vfs_install_file_units(plan, fi);
@@ -5307,13 +5329,54 @@ bool vfs_install_all(void (*progress)(const vfs_install_progress *progress))
     }
 
     // 4] commit the new manifest (a failed install keeps the previous plan,
-    // so the next attempt still knows what is installed) and leave streaming
-    // mode: the game plain-maps the real files from here on
+    // so the next attempt still knows what is installed) ...
     if (!vfs_plan_save(plan_path, plan))
     {
         LOG_ERROR("install: could not persist the plan");
         return false;
     }
+
+    // hybrid handoff (EA manifest): the whole files are installed, the packs
+    // are not. Seed the streaming state db so the handoff boot sees every
+    // installed file as FETCHED (reconcile's already-fetched path trusts the
+    // on-disk copy - the install wrote the decoded payload atomically, so no
+    // blob content check runs and no whole file re-downloads) and keep
+    // STREAMING enabled: the caller runs the streaming boot, which reuses
+    // this persisted plan (same serial, no refinement), fetches the packs'
+    // boot-critical tier blocking and lets every other pack asset fill on
+    // demand - the login screen unblocks without the full pack download
+    if (ea_product)
+    {
+        std::vector<uint8_t> states(vfs_state_asset_count(plan), vfs_pending);
+        size_t gi = 0;
+        size_t packs = 0;
+        for (const auto &file : plan.files)
+        {
+            packs += file.is_uop ? 1 : 0;
+            for (const auto &asset : file.assets)
+            {
+                if (
+                    gi < states.size() && !file.is_uop && !file.streamable &&
+                    !vfs_asset_is_hole(asset))
+                {
+                    states[gi] = vfs_fetched;
+                }
+                ++gi;
+            }
+        }
+        if (!vfs_state_save(fs_path_join(s_params.state_dir, "state.bin"), states))
+        {
+            LOG_ERROR("install: could not seed the streaming state for the hybrid handoff");
+            return false;
+        }
+        LOG_INFO(
+            "install: hybrid phase complete - %zu pack(s) stream on demand from here",
+            packs);
+        LOG_INFO("install: handing over to the streaming boot for the packs");
+        return true;
+    }
+
+    // ... and leave streaming mode: the game plain-maps the real files from here on
     s_plan = plan;
     s_plan_loaded = true;
     s_params.enabled = false;

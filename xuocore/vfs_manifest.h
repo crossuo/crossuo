@@ -155,6 +155,12 @@ bool vfs_path_component_ok(const char *s);
 // produce identical plan bytes.
 bool vfs_manifest_build(const vfs_manifest_params &params, VfsPlan &out_plan);
 
+// true when the product manifest is the official MythicMFT XML tree (the EA
+// format: not a uog json, not an aops patchlist). The install mode reads
+// this to pick the hybrid strategy: EA packs are per-block blob downloads,
+// so their whole files go first and the packs stream on demand
+bool vfs_manifest_product_is_ea(const fs_path &product_file);
+
 // plan refinement: whole-file range assets that are UOP archives become
 // per-block range packs - every archive entry becomes its own asset backed by
 // a byte range of the original file, so a fault streams one block (HTTP
