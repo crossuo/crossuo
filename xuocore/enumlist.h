@@ -1467,6 +1467,9 @@ enum : int32_t
     MAX_SOUND_DATA_INDEX_COUNT = 0x0800,
     MAX_MULTI_DATA_INDEX_COUNT = 0x2200,
     MAX_MUSIC_DATA_INDEX_COUNT = 150,
-    MAX_ANIMATIONS_DATA_INDEX_COUNT = 0x0800,
+    // 0x800 is the legacy client's animation table size; uop-based installs
+    // (>= 7.0.0) ship AnimationFrame assets for ids beyond it, which custom
+    // shards hand out as bodies/mounts (e.g. 0x883)
+    MAX_ANIMATIONS_DATA_INDEX_COUNT = 0x1000,
     MAX_LIGHTS_DATA_INDEX_COUNT = 100,
 };

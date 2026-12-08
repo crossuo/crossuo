@@ -32,6 +32,14 @@
 
 CAnimationManager g_AnimationManager;
 
+// the highest animation id the current data set can resolve: the extended
+// range exists only in uop form (AnimationFrame assets, >= 7.0.0 clients)
+uint16_t MaxAnimationGraphic()
+{
+    return g_Config.ClientVersion >= CV_7000 ? uint16_t(MAX_ANIMATIONS_DATA_INDEX_COUNT)
+                                             : uint16_t(0x0800);
+}
+
 void *LoadSpritePixels(int width, int height, uint16_t *pixels)
 {
     auto *spr = new CSprite();
@@ -181,7 +189,11 @@ uint8_t CAnimationManager::GetStandingGroupForGraphic(uint16_t graphic) const
 
 ANIMATION_GROUPS CAnimationManager::GetGroupIndex(uint16_t graphic) const
 {
-    assert(graphic < MAX_ANIMATIONS_DATA_INDEX_COUNT);
+    // legacy index table bound: shards can hand out ids beyond the range
+        if (graphic >= MaxAnimationGraphic())
+    {
+        return AG_HIGH;
+    }
     switch (g_Index.m_Anim[graphic].Type)
     {
         case AGT_ANIMAL:
@@ -202,7 +214,11 @@ ANIMATION_GROUPS CAnimationManager::GetGroupIndex(uint16_t graphic) const
 
 uint8_t CAnimationManager::GetDieGroupIndex(uint16_t graphic, bool running, bool third)
 {
-    assert(graphic < MAX_ANIMATIONS_DATA_INDEX_COUNT);
+    // legacy index table bound: shards can hand out ids beyond the range
+        if (graphic >= MaxAnimationGraphic())
+    {
+        return running ? LAG_DIE_2 : LAG_DIE_1;
+    }
     auto flags = g_Index.m_Anim[graphic].Flags;
     auto type = g_Index.m_Anim[graphic].Type;
     // low-group offset flags decide which group table the death groups come
@@ -335,6 +351,28 @@ static std::unordered_map<uint32_t, uint32_t> s_AnimationLifetime;
 
 AnimationDirFrames *CAnimationManager::ExecuteAnimation(AnimationState anim, uint32_t ticks)
 {
+    // shards can hand out animation ids that out-range the legacy index
+    // table: drawing one must be a clean miss, not an out-of-bounds read
+    // (release builds strip the assert in uo_animation_create, so the table
+    // index is unchecked there). The extended range (0x800..0xFFF) only has
+    // assets on uop installs: classic (< 7.0.0) data addresses nothing
+    // beyond 0x7FF, so it keeps the legacy cap
+    if (anim.Graphic >= MaxAnimationGraphic() ||
+        anim.Group >= MAX_ANIMATION_GROUPS_COUNT || anim.Direction >= MAX_MOBILE_DIRECTIONS)
+    {
+        // draw runs per frame: report each offending id only once
+        static std::unordered_set<uint16_t> s_reported;
+        if (s_reported.insert(anim.Graphic).second)
+        {
+            Warning(
+                Data,
+                "animation out of range: graphic=0x%04x group=%u dir=%u",
+                anim.Graphic,
+                anim.Group,
+                anim.Direction);
+        }
+        return nullptr;
+    }
     Anim = anim;
     AnimationRefreshStub(anim); // drop a healed placeholder frame set
     auto *animation = uo_animation_get(anim);

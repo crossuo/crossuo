@@ -3,7 +3,7 @@
 
 #pragma once
 
-#define XUO_DEFAULT_CLIENT_VERSION_STR      "7.0.117.0"
+#define XUO_DEFAULT_CLIENT_VERSION_STR      "7.0.118.46"
 #define XUO_DEFAULT_PROTOCOL_VERSION_STR    XUO_DEFAULT_CLIENT_VERSION_STR
 #define XUO_DEFAULT_CLIENT_TYPE             "sa"
 #define XUO_DEFAULT_SERVER_ADDRESS          "login.uoalive.com"

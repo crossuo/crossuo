@@ -1425,6 +1425,9 @@ void CFileManager::UopReadAnimations()
     // register it, so the decode reads fault into the trap and the block
     // streams on demand (mirrors the gump index's planned-address bake).
     static std::map<uint64_t, UopFileEntry> s_streamedEntries;
+    int extendedCount = 0;
+    int extendedMin = -1;
+    int extendedMax = -1;
     for (int animId = 0; animId < MAX_ANIMATIONS_DATA_INDEX_COUNT; animId++)
     {
         DBG_ANIM_ID(animId, "Loading animation asset:");
@@ -1447,6 +1450,14 @@ void CFileManager::UopReadAnimations()
                     asset);
                 g_Index.m_AnimationGroupFile.emplace(GroupId(animId, grpId), data);
                 idx.IsUOP = true;
+                if (animId >= 0x800)
+                {
+                    if (extendedCount++ == 0)
+                    {
+                        extendedMin = animId;
+                    }
+                    extendedMax = animId;
+                }
                 for (int dirId = 0; dirId < 5; dirId++)
                 {
                     auto &dir = group.Direction[dirId];
@@ -1472,6 +1483,14 @@ void CFileManager::UopReadAnimations()
             const auto inserted = s_streamedEntries.emplace(asset, baked).first;
             g_Index.m_AnimationGroupFile.emplace(GroupId(animId, grpId), &inserted->second);
             idx.IsUOP = true;
+            if (animId >= 0x800)
+            {
+                if (extendedCount++ == 0)
+                {
+                    extendedMin = animId;
+                }
+                extendedMax = animId;
+            }
             for (int dirId = 0; dirId < 5; dirId++)
             {
                 auto &dir = group.Direction[dirId];
@@ -1481,6 +1500,52 @@ void CFileManager::UopReadAnimations()
                 dir.FileIndex = index - 1;
             }
         }
+    }
+    // probe the full 32-bit body range the shard might reference: assets
+    // for ids outside the dense index table still matter to know about
+    {
+        int probeCount = 0;
+        int probeMin = -1;
+        int probeMax = -1;
+        for (int animId = 0x1000; animId < 0x10000; animId += 4)
+        {
+            int fileIndex = -1;
+            if (UopGetAnimationAsset(
+                    uo_jenkins_hash(
+                        ("build/animationlegacyframe/" + std::to_string(animId) + "/04.bin")
+                            .c_str()),
+                    fileIndex) != nullptr)
+            {
+                if (probeCount++ == 0)
+                {
+                    probeMin = animId;
+                }
+                probeMax = animId;
+            }
+        }
+        if (probeCount != 0)
+        {
+            Info(
+                Data,
+                "animation index: %d uop assets beyond the dense table"
+                " (0x1000..%04X), max id 0x%04X",
+                probeCount,
+                probeMin,
+                probeMax);
+        }
+    }
+    if (extendedCount != 0)
+    {
+        Info(
+            Data,
+            "animation index: %d extended-range groups (0x800..%04X), max id 0x%04X",
+            extendedCount,
+            extendedMin,
+            extendedMax);
+    }
+    else
+    {
+        Info(Data, "animation index: no extended-range (0x800+) groups in the uop data");
     }
 }
 
