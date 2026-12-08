@@ -100,6 +100,7 @@ EM_JS(int, web_import_env, (), {
 #endif
 #include <external/popts.h>
 #include <xuocore/client_info.h>
+#include <xuocore/http.h> // http_init (the --shard lookup downloads the list)
 #include <xuocore/uodata.h>
 #include <xuocore/vfs.h>
 #include <common/logging/logging.h>
@@ -459,9 +460,71 @@ bool load_config()
         const bool config_exists = LoadGlobalConfig();
 
     // command line wins over the config file for the shard name
+    astr_t cli_shard_protocol; // the resolved shard's protocol pin (below)
     if (g_cli["shard"].was_set() && !g_cli["shard"].get().string.empty())
     {
         g_Config.ShardName = g_cli["shard"].get().string;
+#if defined(XUO_LAUNCHER_EMBEDDED)
+        // a named --shard selects the FULL shard profile, not just the
+        // install-dir label: resolve the name in the shard list (the same
+        // list the launcher uses, honoring --shards-cfg) and apply it. The
+        // profile carries the shard's ProductUrl (its data manifest), the
+        // InstallMode pin, the loginserver and the version/type/crypt
+        // identity - without this the data pipeline fetched the DEFAULT
+        // manifest into the shard's own directory, and the login went to
+        // whatever server the config carried
+        // the shard list download is the FIRST http use in a plain boot
+        // (the streaming engine initializes the layer later): http_init is
+        // the layer's documented lazy-setup entry and is idempotent - without
+        // it http_get_file runs with no curl handle and fails every call
+        http_init();
+        xuol::load_shards();
+        bool resolved = false;
+        for (int i = 1; i < xuol::shard_count(); ++i) // 0 = "<custom shard>"
+        {
+            const auto shard = xuol::shard_by_id(i);
+            if (
+                shard.name == nullptr ||
+                str_lower(astr_t(shard.name)) != str_lower(g_Config.ShardName))
+            {
+                continue;
+            }
+            ::shard_profile profile;
+            profile.name = shard.name;
+            profile.loginserver = shard.loginserver != nullptr ? shard.loginserver : "";
+            profile.clientversion = shard.clientversion != nullptr ? shard.clientversion : "";
+            profile.clienttype = shard.clienttype != nullptr ? shard.clienttype : "";
+            profile.crypt = shard.crypt;
+            profile.product_url = shard.product_url != nullptr ? shard.product_url : "";
+            profile.install_mode = shard.install_mode != nullptr ? shard.install_mode : "";
+            profile.web = shard.web != nullptr ? shard.web : "";
+            profile.account_page = shard.account_page != nullptr ? shard.account_page : "";
+            profile.video = shard.video != nullptr ? shard.video : "";
+            profile.other = shard.other;
+            profile.community = shard.community;
+            profile.seed_override = shard.seed_override != nullptr ? shard.seed_override : "";
+            profile.system_check_override =
+                shard.system_check_override != nullptr ? shard.system_check_override : "";
+            // "" keeps the client's own Assistant= value; "no" forbids it
+            profile.assistant = shard.assistant ? "" : "no";
+            profile.language = shard.language != nullptr ? shard.language : "";
+            profile.report_language =
+                shard.report_language != nullptr ? shard.report_language : "";
+            profile.login_theme = shard.login_theme != nullptr ? shard.login_theme : "";
+            cli_shard_protocol = shard.protocolversion != nullptr ? shard.protocolversion : "";
+            ApplyShardProfile(profile);
+            resolved = true;
+            break;
+        }
+        if (!resolved)
+        {
+            Warning(
+                Client,
+                "shard '%s' not found in the shard list (unreachable shard"
+                " server or a mistyped name) - using the configured defaults",
+                g_Config.ShardName.c_str());
+        }
+#endif
     }
 
     // ... and for the version markers (the web shell passes the shard
@@ -525,7 +588,8 @@ bool load_config()
     }
     ApplyClientVersionOverride(
         g_cli["clientversion"].was_set() ? g_cli["clientversion"].get().string : astr_t(),
-        g_cli["protocolversion"].was_set() ? g_cli["protocolversion"].get().string : astr_t(),
+        g_cli["protocolversion"].was_set() ? g_cli["protocolversion"].get().string
+                                           : cli_shard_protocol,
         g_cli["clienttype"].was_set() ? g_cli["clienttype"].get().string : astr_t());
     LogClientVersionInfo();
 
