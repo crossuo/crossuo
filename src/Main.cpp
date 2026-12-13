@@ -311,6 +311,82 @@ void fatal_error_dialog(const char *message)
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", message, nullptr);
 }
 
+#if defined(XUO_LAUNCHER_EMBEDDED)
+// resolve a shard name in the shard list and apply its profile. Exact
+// case-insensitive match first, then a containment match, so a config that
+// ships a short name ("Faerham Citadel") still finds the list entry
+// ("UO Realms: Faerham Citadel"). Returns false when nothing matched.
+static bool ResolveAndApplyShardProfile(const astr_t &name, astr_t &protocol_out)
+{
+    if (name.empty())
+    {
+        return false;
+    }
+    // the shard list download is the FIRST http use in a plain boot
+    // (the streaming engine initializes the layer later): http_init is
+    // the layer's documented lazy-setup entry and is idempotent - without
+    // it http_get_file runs with no curl handle and fails every call
+    http_init();
+    xuol::load_shards();
+
+    const auto needle = str_lower(name);
+    int found = -1;
+    int fuzzy = -1;
+    for (int i = 1; i < xuol::shard_count(); ++i) // 0 = "<custom shard>"
+    {
+        const auto shard = xuol::shard_by_id(i);
+        if (shard.name == nullptr)
+        {
+            continue;
+        }
+        const auto entry = str_lower(astr_t(shard.name));
+        if (entry == needle)
+        {
+            found = i;
+            break;
+        }
+        if (fuzzy < 0 && entry.find(needle) != astr_t::npos)
+        {
+            fuzzy = i;
+        }
+    }
+    if (found < 0)
+    {
+        found = fuzzy;
+    }
+    if (found < 0)
+    {
+        return false;
+    }
+
+    const auto shard = xuol::shard_by_id(found);
+    ::shard_profile profile;
+    profile.name = shard.name;
+    profile.loginserver = shard.loginserver != nullptr ? shard.loginserver : "";
+    profile.clientversion = shard.clientversion != nullptr ? shard.clientversion : "";
+    profile.clienttype = shard.clienttype != nullptr ? shard.clienttype : "";
+    profile.crypt = shard.crypt;
+    profile.product_url = shard.product_url != nullptr ? shard.product_url : "";
+    profile.install_mode = shard.install_mode != nullptr ? shard.install_mode : "";
+    profile.web = shard.web != nullptr ? shard.web : "";
+    profile.account_page = shard.account_page != nullptr ? shard.account_page : "";
+    profile.video = shard.video != nullptr ? shard.video : "";
+    profile.other = shard.other;
+    profile.community = shard.community;
+    profile.seed_override = shard.seed_override != nullptr ? shard.seed_override : "";
+    profile.system_check_override =
+        shard.system_check_override != nullptr ? shard.system_check_override : "";
+    // "" keeps the client's own Assistant= value; "no" forbids it
+    profile.assistant = shard.assistant ? "" : "no";
+    profile.language = shard.language != nullptr ? shard.language : "";
+    profile.report_language = shard.report_language != nullptr ? shard.report_language : "";
+    profile.login_theme = shard.login_theme != nullptr ? shard.login_theme : "";
+    protocol_out = shard.protocolversion != nullptr ? shard.protocolversion : "";
+    ApplyShardProfile(profile);
+    return true;
+}
+#endif // XUO_LAUNCHER_EMBEDDED
+
 bool load_config()
 {
     // builds the streaming params from the command line flags
@@ -473,49 +549,8 @@ bool load_config()
         // identity - without this the data pipeline fetched the DEFAULT
         // manifest into the shard's own directory, and the login went to
         // whatever server the config carried
-        // the shard list download is the FIRST http use in a plain boot
-        // (the streaming engine initializes the layer later): http_init is
-        // the layer's documented lazy-setup entry and is idempotent - without
-        // it http_get_file runs with no curl handle and fails every call
-        http_init();
-        xuol::load_shards();
-        bool resolved = false;
-        for (int i = 1; i < xuol::shard_count(); ++i) // 0 = "<custom shard>"
-        {
-            const auto shard = xuol::shard_by_id(i);
-            if (
-                shard.name == nullptr ||
-                str_lower(astr_t(shard.name)) != str_lower(g_Config.ShardName))
-            {
-                continue;
-            }
-            ::shard_profile profile;
-            profile.name = shard.name;
-            profile.loginserver = shard.loginserver != nullptr ? shard.loginserver : "";
-            profile.clientversion = shard.clientversion != nullptr ? shard.clientversion : "";
-            profile.clienttype = shard.clienttype != nullptr ? shard.clienttype : "";
-            profile.crypt = shard.crypt;
-            profile.product_url = shard.product_url != nullptr ? shard.product_url : "";
-            profile.install_mode = shard.install_mode != nullptr ? shard.install_mode : "";
-            profile.web = shard.web != nullptr ? shard.web : "";
-            profile.account_page = shard.account_page != nullptr ? shard.account_page : "";
-            profile.video = shard.video != nullptr ? shard.video : "";
-            profile.other = shard.other;
-            profile.community = shard.community;
-            profile.seed_override = shard.seed_override != nullptr ? shard.seed_override : "";
-            profile.system_check_override =
-                shard.system_check_override != nullptr ? shard.system_check_override : "";
-            // "" keeps the client's own Assistant= value; "no" forbids it
-            profile.assistant = shard.assistant ? "" : "no";
-            profile.language = shard.language != nullptr ? shard.language : "";
-            profile.report_language =
-                shard.report_language != nullptr ? shard.report_language : "";
-            profile.login_theme = shard.login_theme != nullptr ? shard.login_theme : "";
-            cli_shard_protocol = shard.protocolversion != nullptr ? shard.protocolversion : "";
-            ApplyShardProfile(profile);
-            resolved = true;
-            break;
-        }
+        const bool resolved =
+            ResolveAndApplyShardProfile(g_Config.ShardName, cli_shard_protocol);
         if (!resolved)
         {
             Warning(
@@ -526,6 +561,27 @@ bool load_config()
         }
 #endif
     }
+#if defined(XUO_LAUNCHER_EMBEDDED)
+    else if (
+        !g_cli["config"].was_set() && !g_Config.CustomPathSet && !g_Config.ShardName.empty())
+    {
+        // a plain boot (no --shard) still resolves the persisted shard name:
+        // the shard state file only carries what a previous profile applied,
+        // and a hand-made / shard-shipped crossuo.cfg that only NAMES the
+        // shard would otherwise boot with no ProductUrl and no version pin -
+        // the default EA manifest then downloads into the shard's own
+        // directory (the Faerham Citadel report). A --config profile is the
+        // authoritative input instead (not overridden here), and a manually
+        // configured data path is left alone
+        if (!ResolveAndApplyShardProfile(g_Config.ShardName, cli_shard_protocol))
+        {
+            Info(
+                Client,
+                "shard '%s' is not in the shard list - using the configured values",
+                g_Config.ShardName.c_str());
+        }
+    }
+#endif
 
     // ... and for the version markers (the web shell passes the shard
     // profile's clientversion/protocolversion/clienttype here; there is no
