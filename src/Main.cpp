@@ -1356,21 +1356,27 @@ int main(int argc, char **argv)
     // CPacketManager::OnPacket and CGame::ProcessPacket) actually print.
     // The dump level is 2 (SAFE_*) / 1 (DEBUG_*); both need the system bit,
     // and SAFE needs cutoff >= 2. g_LogEnabled is the runtime gate.
+    // the log file goes into the appdata folder, NOT the process working
+    // directory: on macOS a Finder/bundle launch runs with the working
+    // directory at '/', where fopen fails (SIP-protected root) and the log
+    // silently vanishes - the exact "there is no crossuo.log" report. Next
+    // to the config files it is also where a player is told to look
+    const auto logPath = FilePath("crossuo.log");
     if (g_cli["packet-dump"].was_set())
     {
         g_LogEnabled = eLogSystem::LogSystemAll;
-        LogInit(argc, argv, "crossuo.log", 3);
+        LogInit(argc, argv, fs_path_ascii(logPath), 3);
     }
     else
     {
-        LogInit(argc, argv, "crossuo.log");
+        LogInit(argc, argv, fs_path_ascii(logPath));
     }
     // --log-verbose: the CLI is parsed after LogInit, so the cutoff is
     // raised here; DEBUG lines (streaming transfer timing) become visible
     if (g_cli["log-verbose"].was_set())
     {
         g_LogEnabled = eLogSystem::LogSystemAll;
-        LogSetVerbosity(2, "crossuo.log");
+        LogSetVerbosity(2, fs_path_ascii(logPath));
     }
 
     // window hints (GL profile/version, and the forced EGL backend on the
@@ -1438,9 +1444,22 @@ int main(int argc, char **argv)
 #endif // #if defined(USE_GL3) || defined(USE_GLES) || defined(USE_GL1)
         if (!g_GameWindow.Create(ClientWindowTitle().c_str(), false, 640, 480))
         {
-            const char *errMsg =
-                "Failed to create CrossUO client window. May be caused by a missing configuration file.";
-            ErrorMessage(Client, errMsg, "error initializing game window");
+            // the SDL error is the real diagnosis (window subsystem, context
+            // probe or SDL_CreateWindow all funnel here); the old text blamed
+            // the configuration, which sent every report down the wrong path
+            const char *sdlError = SDL_GetError();
+            char message[640];
+            snprintf(
+                message,
+                sizeof(message),
+                "Failed to create the CrossUO client window.\n\n"
+                "Graphics error: %s\n\n"
+                "This is a window/OpenGL failure, not a configuration problem.\n"
+                "Details were written to:\n%s",
+                sdlError && sdlError[0] ? sdlError : "no SDL error reported",
+                fs_path_ascii(logPath));
+            Error(Client, "error initializing game window: %s", sdlError);
+            ErrorMessage(Client, message, "error initializing game window");
             return -1;
         }
     }
