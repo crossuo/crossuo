@@ -651,7 +651,9 @@ size_t ParseByteList(const astr_t &text, uint8_t *out, size_t max)
 
 // parse one config file: scope filters which key groups apply
 // (CONFIG_SCOPE_GLOBAL: client-wide keys only; CONFIG_SCOPE_SHARD:
-// shard-scoped keys only; CONFIG_SCOPE_ALL: everything)
+// shard-scoped keys only; CONFIG_SCOPE_ALL: everything). ShardName is
+// exempt from the GLOBAL filter: the global file's ShardName= is the
+// last-used-shard pointer every load must see
 static bool ParseConfigFile(const fs_path &configPath, uint32_t scope)
 {
     fs_path cfg = configPath;
@@ -679,6 +681,14 @@ static bool ParseConfigFile(const fs_path &configPath, uint32_t scope)
         if (strings[0][0] == '[')
             continue;
         const auto key = config::GetConfigKey(strings[0]);
+        // scope filtering: a global load must not apply shard-scoped state
+        // (a stale global ClientVersion would fight the shard's own), and a
+        // shard-state load must not re-apply client-wide prefs
+        if (scope == MSCC_SCOPE_GLOBAL && key != MSCC_SHARD_NAME &&
+            config::IsShardScopedKey(key))
+            continue;
+        if (scope == MSCC_SCOPE_SHARD && key != MSCC_NONE && !config::IsShardScopedKey(key))
+            continue;
         if (strings.size() == 1)
         {
             // the text parser drops empty values, so `key=` arrives as a
@@ -1084,12 +1094,18 @@ bool LoadGlobalConfig()
     {
         ParseConfigFile(stateFile, MSCC_SCOPE_SHARD);
     }
-    else
+    else if (!shard.empty())
     {
         // migration bootstrap: a global file written before the shard
         // split carries the last shard's values inline - honor them for
         // this boot; the shutdown save relocates them into the shard file
         ParseConfigFile(globalPath, MSCC_SCOPE_SHARD);
+    }
+    else
+    {
+        // no shard: the pre-split single-config model - the global file
+        // owns everything for this session (credentials, version, server)
+        ParseConfigFile(globalPath, MSCC_SCOPE_ALL);
     }
 
     // layer 3: an explicit -c/--config profile is authoritative for the
@@ -1116,6 +1132,18 @@ bool LoadGlobalConfig()
 
     ClientVersionFixup(s_Mark.ProtocolVersion);
     ApplyLanguageSettings();
+
+    // create the shard state file on launch, not only on exit: a session
+    // that never reaches the exit save (crash, force quit, a restart request
+    // that tears the window down, or a player closing during the first data
+    // download) would otherwise leave no crossuo-<shard>.cfg behind, and the
+    // next boot would find the shard's identity gone (login server, version,
+    // links, credentials all reset to defaults). Only a missing file is
+    // created - an existing one keeps the values its session last saved
+    if (!shard.empty() && !fs_path_exists(ShardStateFile(shard)))
+    {
+        SaveGlobalConfig();
+    }
     return exists;
 }
 
@@ -1171,10 +1199,30 @@ void SaveGlobalConfig(bool launcher_apply)
         if (cfg != nullptr)
         {
             fprintf(cfg, "ShardName=%s\n", g_Config.ShardName.c_str());
-            fprintf(cfg, "AutoLogin=%s\n", (g_Config.AutoLogin ? "yes" : "no"));
-            if (s_Mark.UseVerdata)
+            // the keys below are shard-scoped (config::IsShardScopedKey):
+            // with an active shard they live in its own state file - a
+            // global copy would survive shard switches and fight the shard's
+            // own values on load. Only a shard-less session (the pre-split
+            // single-config model) persists them here
+            const bool no_shard = g_Config.ShardName.empty();
+            if (no_shard)
             {
-                fprintf(cfg, "UseVerdata=%s\n", (g_Config.UseVerdata ? "yes" : "no"));
+                fprintf(cfg, "AutoLogin=%s\n", (g_Config.AutoLogin ? "yes" : "no"));
+                if (s_Mark.UseVerdata)
+                {
+                    fprintf(cfg, "UseVerdata=%s\n", (g_Config.UseVerdata ? "yes" : "no"));
+                }
+                if (g_Config.ClientVersionModified)
+                {
+                    fprintf(cfg, "ClientVersion=%s\n", g_Config.ClientVersionString.c_str());
+                }
+                if (s_Mark.ProtocolVersion)
+                {
+                    fprintf(
+                        cfg,
+                        "ProtocolClientVersion=%s\n",
+                        g_Config.ProtocolClientVersionString.c_str());
+                }
             }
             if (!g_Config.AskUrlHandler)
             {
@@ -1194,17 +1242,6 @@ void SaveGlobalConfig(bool launcher_apply)
                     g_Config.Key3,
                     g_Config.Seed);
             }
-            if (g_Config.ClientVersionModified)
-            {
-                fprintf(cfg, "ClientVersion=%s\n", g_Config.ClientVersionString.c_str());
-            }
-            if (s_Mark.ProtocolVersion)
-            {
-                fprintf(
-                cfg,
-                "ProtocolClientVersion=%s\n",
-                g_Config.ProtocolClientVersionString.c_str());
-            }
             fflush(cfg);
             fs_close(cfg);
         }
@@ -1214,7 +1251,10 @@ void SaveGlobalConfig(bool launcher_apply)
         }
     }
 
-    // 2] shard state file (the active shard's identity and session data)
+    // 2] shard state file (the active shard's identity and session data);
+    // no shard (the legacy single-config model) keeps everything in the
+    // global file - writing here would create a junk "crossuo-.cfg"
+    if (!g_Config.ShardName.empty())
     {
         const auto cfgPath = ShardStateFile(g_Config.ShardName);
         fs_path_create(fs_path_from(fs_path_ascii(FilePath(""))));

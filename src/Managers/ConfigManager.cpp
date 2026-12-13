@@ -365,6 +365,13 @@ void CConfigManager::Init()
     }
 
     UpdateRange = g_MaxViewRange;
+
+    // the frame delay lives in g_FrameDelay's initializer (30ms - the legacy
+    // ~33fps cap) and only SetClientFPS recomputes it; on a clean slate no
+    // config file carries ClientFPS=, so the default (uncapped) fps must be
+    // applied explicitly here or first runs are limited to ~30fps until the
+    // player touches the options' fps slider
+    SetClientFPS(m_ClientFPS);
 }
 
 void CConfigManager::DefaultPage1()

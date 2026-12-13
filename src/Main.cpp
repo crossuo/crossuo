@@ -669,10 +669,12 @@ bool load_config()
         Info(Client, "\tStreaming Data Path: %s", fs_path_ascii(g_UOPath));
         // the streamed product is the modern uop distribution; a config
         // pinned to a pre-uop client version cannot consume it. An EXPLICIT
-        // product (--streaming-product, the shard deployment's own data) is
-        // the shard owner's vouch: their version stands, however old
-        if (!g_cli["streaming-product"].was_set() &&
-            g_Config.ClientVersion < VERSION(7, 0, 0, 0))
+        // product (--streaming-product, or a shard profile's own
+        // ProductUrl - the shard deployment's own data) is the shard
+        // owner's vouch: their version stands, however old
+        const bool explicit_product =
+            g_cli["streaming-product"].was_set() || g_Config.DataProductUrlSet;
+        if (!explicit_product && g_Config.ClientVersion < VERSION(7, 0, 0, 0))
         {
             g_Config.ClientVersion = CV_LATEST;
             char str[32] = {};
