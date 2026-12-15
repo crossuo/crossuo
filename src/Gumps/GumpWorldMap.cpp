@@ -627,6 +627,21 @@ void CGumpWorldMap::PrepareContent()
 
     int map = GetCurrentMap();
 
+    // the displayed texture follows the resolved map: in "Current map" mode a
+    // map change (0xBF/8 -> CGame::ChangeMap) swaps g_CurrentMap under the open
+    // gump, and LoadMap below already loads the new map's texture - without the
+    // Index update the gump keeps drawing the old map (the radar map re-reads
+    // the current map every frame, so it switches on its own). The offset reset
+    // mirrors the map combobox's switch handling; with the player link on, the
+    // branch below re-centers on the player right after.
+    if (m_MapData->Index != map)
+    {
+        m_MapData->Index = map;
+        OffsetX = CurrentOffsetX = 0;
+        OffsetY = CurrentOffsetY = 0;
+        WantRedraw = true;
+    }
+
     LoadMap(map);
 
     int mapWidth = 0;
