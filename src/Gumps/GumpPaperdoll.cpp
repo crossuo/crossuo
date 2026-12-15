@@ -513,7 +513,15 @@ void CGumpPaperdoll::UpdateContent()
     //if (obj->IsHuman())
     {
         bool useSlots = g_Config.ClientVersion > CV_200 ? g_ConfigManager.GetPaperdollSlots() : false;
-        static const int maxPaperdollSlots = 6;
+        // nine slots down the left side (helmet..talisman) and six down the
+        // right (robe..shoes), 21px apart - the reference paperdoll layout
+        static const int maxPaperdollSlots = 15;
+        static constexpr int leftColumnCount = 9;
+        static const int slotLayers[maxPaperdollSlots] = {
+            OL_HELMET, OL_EARRINGS, OL_NECKLACE, OL_RING,   OL_BRACELET, OL_TUNIC,
+            OL_1_HAND, OL_2_HAND,   OL_TALISMAN,
+            OL_ROBE,   OL_GLOVES,   OL_PANTS,    OL_ARMS,   OL_CLOAK,    OL_SHOES,
+        };
         CGameItem *slotObjects[maxPaperdollSlots] = { 0 };
         // draw order is graphic-driven (see ItemDrawOrder.h), not the plain
         // layer order: later entries paint on top of earlier ones
@@ -541,40 +549,13 @@ void CGumpPaperdoll::UpdateContent()
             {
                 if (useSlots)
                 {
-                    switch (layer)
+                    for (int s = 0; s < maxPaperdollSlots; s++)
                     {
-                        case OL_HELMET:
+                        if (slotLayers[s] == layer)
                         {
-                            slotObjects[0] = equipment;
+                            slotObjects[s] = equipment;
                             break;
                         }
-                        case OL_EARRINGS:
-                        {
-                            slotObjects[1] = equipment;
-                            break;
-                        }
-                        case OL_NECKLACE:
-                        {
-                            slotObjects[2] = equipment;
-                            break;
-                        }
-                        case OL_RING:
-                        {
-                            slotObjects[3] = equipment;
-                            break;
-                        }
-                        case OL_BRACELET:
-                        {
-                            slotObjects[4] = equipment;
-                            break;
-                        }
-                        case OL_TUNIC:
-                        {
-                            slotObjects[5] = equipment;
-                            break;
-                        }
-                        default:
-                            break;
                     }
                 }
 
@@ -631,14 +612,18 @@ void CGumpPaperdoll::UpdateContent()
 
         if (useSlots)
         {
-            int yPtr = 75;
             bool scaleImages = g_ConfigManager.GetScaleImagesInPaperdollSlots();
             for (int i = 0; i < maxPaperdollSlots; i++)
             {
+                // left column: helmet..talisman; right column: robe..shoes
+                const bool leftColumn = i < leftColumnCount;
+                const int slotX = leftColumn ? 2 : 162;
+                const int slotY = 70 + 21 * (leftColumn ? i : (i - leftColumnCount));
+
                 CGUIGumppicTiled *backgroundSlot = (CGUIGumppicTiled *)m_DataBox->Add(
-                    new CGUIGumppicTiled(0x243A, 1, yPtr, 19, 20));
+                    new CGUIGumppicTiled(0x243A, slotX, slotY, 19, 20));
                 CGUIGumppic *scopeSlot =
-                    (CGUIGumppic *)m_DataBox->Add(new CGUIGumppic(0x2344, 1, yPtr));
+                    (CGUIGumppic *)m_DataBox->Add(new CGUIGumppic(0x2344, slotX, slotY));
 
                 CGameItem *slotEquipment = slotObjects[i];
                 if (slotEquipment != nullptr)
@@ -653,14 +638,13 @@ void CGumpPaperdoll::UpdateContent()
 
                     if (spr == nullptr)
                     {
-                        yPtr += 21;
                         continue;
                     }
 
                     int tileOffsetX = (13 - spr->ImageWidth) / 2;
                     int tileOffsetY = (14 - spr->ImageHeight) / 2;
-                    int tileX = 4;
-                    int tileY = 3 + yPtr;
+                    int tileX = slotX + 3;
+                    int tileY = slotY + 3;
                     if (scaleImages && (tileOffsetX < 0 || tileOffsetY < 0))
                     {
                         short imageWidth = 0;
@@ -672,7 +656,6 @@ void CGumpPaperdoll::UpdateContent()
                         int wantImageHeight = spr->ImageHeight;
                         if (pixels.empty() || (wantImageWidth == 0) || (wantImageHeight == 0))
                         {
-                            yPtr += 21;
                             continue;
                         }
 
@@ -736,7 +719,6 @@ void CGumpPaperdoll::UpdateContent()
                     backgroundSlot->Serial = slotSerial;
                     scopeSlot->Serial = slotSerial;
                 }
-                yPtr += 21;
             }
         }
     }

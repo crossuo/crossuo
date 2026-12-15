@@ -606,7 +606,7 @@ void CGumpOptions::InitToolTip()
         case ID_GO_P2_PAPERDOLL_SLOTS:
         {
             g_ToolTip.Set(
-                L"Add slots in paperdoll gump for:\nHelmet\nEarrings\nNecklace\nRing\nBracelet\nBody Sash");
+                L"Add squared slots in paperdoll for easier handling");
             break;
         }
         case ID_GO_P2_REMOVE_STATUSBARS_WITHOUT_OBJECTS:
