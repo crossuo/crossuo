@@ -1084,37 +1084,21 @@ MACRO_RETURN_CODE CMacroManager::Process(CMacroObject *macro)
         }
         case MC_CAST_SPELL:
         {
-            int spell = (macro->SubCode - MSC_G6_CLUMSY + 1);
-            if (spell > 0 && spell <= 151)
+            // The cast-spell macro list (MSC_G6_*) is in spell-table order -
+            // s_MacroAction[] and the table's per-school offset asserts agree
+            // spell for spell - so the flat index maps straight onto the table.
+            // The old dense-layout arithmetic (+100 per school, +100 more past
+            // Chivalry) only ever matched Magery: every other school's id landed
+            // outside the table (Cleanse by Fire went out as 282 instead of
+            // 201) and the server answered "You do not have that spell!"
+            // (cliloc 500015) because no book carries the bogus id. The wire id
+            // is 1-based (servers subtract 1), exactly what the table holds.
+            const int spell = (macro->SubCode - MSC_G6_CLUMSY + 1);
+            const int spellCount = MSC_G7_HOSTILE - MSC_G6_CLUMSY; // the list's own bound
+            if (spell > 0 && spell <= spellCount)
             {
-                const int spellsCountTable[] = {
-                    int(SpellCount::Magery),    int(SpellCount::Necromancy),
-                    int(SpellCount::Chivalry),  int(SpellCount::Bushido),
-                    int(SpellCount::Ninjitsu),  int(SpellCount::Spellweaving),
-                    int(SpellCount::Mysticism), int(SpellCount::Mastery),
-                };
-                static_assert(countof(spellsCountTable) == ST_COUNT, "missing spell count");
-
-                int totalCount = 0;
-                int spellType = 0;
-                for (spellType = 0; spellType < 7; spellType++)
-                {
-                    totalCount += spellsCountTable[spellType];
-                    if (spell < totalCount)
-                    {
-                        break;
-                    }
-                }
-
-                if (spellType < 7)
-                {
-                    spell += spellType * 100;
-                    if (spellType > 2)
-                    {
-                        spell += 100;
-                    }
-                    g_Game.CastSpell(spell);
-                }
+                const auto &s = GetSpell(spell - 1);
+                g_Game.CastSpell(s.Id);
             }
             break;
         }
