@@ -124,8 +124,10 @@ void CGameWindow::SetRenderTimerDelay(int delay)
 
 bool CGameWindow::OnCreate()
 {
+    SDL_ClearError();
     if (!Render_Init(m_window))
     {
+        m_CreateFailure = "renderer initialization (OpenGL context)";
         Error(Client, "error initializing OpenGL");
         ShowMessage("Error initializing OpenGL", "Error");
         return false;
@@ -145,8 +147,13 @@ bool CGameWindow::OnCreate()
         Info(Client, "splash screen displayed");
     }
 
+    // install failures are data errors (logged + SDL_Log'd by InstallContinue),
+    // not SDL errors: clear the sticky error so the boot dialog does not
+    // attribute a leftover to this stage
+    SDL_ClearError();
     if (!g_Game.Install())
     {
+        m_CreateFailure = "game data install";
         return false;
     }
 
@@ -1420,10 +1427,35 @@ void CGameWindow::GetPositionSize(int *x, int *y, int *width, int *height) const
 
 bool CGameWindow::Create(const char *title, bool showCursor, int width, int height)
 {
+    m_CreateFailure.clear();
+    // SDL errors are sticky and the boot failure dialog reports SDL_GetError():
+    // clear before every stage below, so a leftover from an earlier subsystem
+    // is never blamed for this stage's failure
+    SDL_ClearError();
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
     {
+        m_CreateFailure = "SDL video subsystem initialization";
         return false;
     }
+#if !defined(XUO_EMSC)
+    // SDL's cocoa driver tolerates a failed display enumeration: it keeps the
+    // CGGetOnlineDisplayList error and continues with zero displays; window
+    // placement then computes from zeroed bounds and the GL context creation
+    // dereferences a NULL display. Fail here with a name instead - this state
+    // means the screen is locked or asleep, the session is not ready yet, or
+    // the display subsystem is unavailable (the transient first-launch window
+    // failure macOS users hit right after waking the machine).
+    if (SDL_GetPrimaryDisplay() == 0)
+    {
+        SDL_ClearError(); // GetPrimaryDisplay's "not initialized" text is noise here
+        m_CreateFailure = "display enumeration (no displays available)";
+        Error(
+            Client,
+            "SDL enumerated 0 displays after video init: screen locked/asleep, "
+            "session not ready, or CGGetOnlineDisplayList failed");
+        return false;
+    }
+#endif
     // The context flavour has to be settled before the first window with
     // SDL_WINDOW_OPENGL exists: SDL chooses the GL/EGL library the first time
     // it sees one and never revisits that choice. glctx_probe creates and
@@ -1448,6 +1480,7 @@ bool CGameWindow::Create(const char *title, bool showCursor, int width, int heig
 #endif
     if (flavor == GLCTX_FLAVOR_NONE)
     {
+        m_CreateFailure = "OpenGL context probe (no usable GL context)";
         SDL_ShowSimpleMessageBox(
             SDL_MESSAGEBOX_ERROR,
             "Error",
@@ -1480,9 +1513,11 @@ bool CGameWindow::Create(const char *title, bool showCursor, int width, int heig
 #endif
     // SDL3 window creation takes no explicit position (use
     // SDL_SetWindowPosition afterwards when needed)
+    SDL_ClearError();
     m_window = SDL_CreateWindow(title, width, height, window_flags);
     if (m_window == nullptr)
     {
+        m_CreateFailure = "window creation";
         SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Coult not create window: %s\n", SDL_GetError());
         return false;
     }

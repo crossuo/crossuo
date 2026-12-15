@@ -240,6 +240,12 @@ static bool glctx_try_create(enum glctx_flavor flavor, bool debug_context)
 {
     glctx_apply_attributes(flavor, debug_context);
 
+    // SDL errors are sticky: clear them so the messages below report THIS
+    // attempt's failure. A leftover from an earlier subsystem (window
+    // bookkeeping queries display ids through SDL_GetDisplayIndex, which sets
+    // "Invalid display" for a window without display data) would otherwise
+    // be printed as the probe's own error.
+    SDL_ClearError();
     SDL_Window *window = SDL_CreateWindow(
         "crossuo-gl-probe", 1, 1, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
     if (window == NULL)
@@ -249,6 +255,7 @@ static bool glctx_try_create(enum glctx_flavor flavor, bool debug_context)
         return false;
     }
 
+    SDL_ClearError();
     SDL_GLContext context = SDL_GL_CreateContext(window);
     if (context == NULL)
     {

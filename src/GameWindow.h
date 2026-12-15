@@ -41,6 +41,9 @@ public:
     void MaximizeWindow();
 
     bool Create(const char *title, bool showCursor = false, int width = 800, int height = 600);
+    // the startup stage that made Create() fail (empty on success); the boot
+    // failure dialog reports it so a data-load failure is not blamed on graphics
+    const astr_t &GetCreateFailure() const { return m_CreateFailure; }
 #if defined(XUO_EMSC)
     // web: runs the post-install part of the boot once the main loop sees the
     // streamed install complete (Create returns early while it streams)
@@ -100,6 +103,7 @@ private:
     CSize m_MinSize = CSize(640, 480);
     CSize m_MaxSize = CSize(640, 480);
     int m_iRenderDelay = 0;
+    astr_t m_CreateFailure;
 };
 
 extern CGameWindow g_GameWindow;

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2020 Danny Angelo Carminati Grein
 
 #include "white_label.h"
+#include <cstdio>
 #include <iostream>
 #include <time.h>
 #if defined(XUO_EMSC)
@@ -1295,6 +1296,56 @@ static int Run()
 #if defined(XUO_EMSC)
 #endif
 
+// LogInit opens the log with mode 'w' (truncate): without rotation the failed
+// launch's log is gone by the time the user retries - the evidence for the
+// report is lost. Shift the previous generations aside first so the failed
+// run survives: crossuo.log -> crossuo-1.log -> ... -> crossuo-3.log (oldest
+// dropped).
+static void RotateLogFileGenerations(const fs_path &logPath)
+{
+    constexpr int kGenerations = 3;
+    char name[32];
+
+    // drop the oldest generation
+    snprintf(name, sizeof(name), "crossuo-%d.log", kGenerations);
+    const fs_path oldest = FilePath(name);
+    if (fs_path_exists(oldest))
+    {
+        fs_del(oldest);
+    }
+
+    // shift crossuo-(i).log -> crossuo-(i+1).log, newest first so no target
+    // collides with a not-yet-shifted source; Windows' rename refuses an
+    // existing target (POSIX overwrites), so remove it first
+    for (int i = kGenerations - 1; i >= 1; --i)
+    {
+        snprintf(name, sizeof(name), "crossuo-%d.log", i);
+        const fs_path from = FilePath(name);
+        snprintf(name, sizeof(name), "crossuo-%d.log", i + 1);
+        const fs_path to = FilePath(name);
+        if (!fs_path_exists(from))
+        {
+            continue;
+        }
+        if (fs_path_exists(to))
+        {
+            fs_del(to);
+        }
+        std::rename(fs_path_ascii(from), fs_path_ascii(to));
+    }
+
+    // the live log becomes the newest generation
+    if (fs_path_exists(logPath))
+    {
+        const fs_path to = FilePath("crossuo-1.log");
+        if (fs_path_exists(to))
+        {
+            fs_del(to);
+        }
+        std::rename(fs_path_ascii(logPath), fs_path_ascii(to));
+    }
+}
+
 // first boot experience: when no crossuo:// handler is registered yet, offer
 // to register one (user-scope, no elevation) so shard config hotlinks work
 // straight from the browser (`crossuo://host/path/config.cfg`). Skipped on
@@ -1418,6 +1469,9 @@ int main(int argc, char **argv)
     // silently vanishes - the exact "there is no crossuo.log" report. Next
     // to the config files it is also where a player is told to look
     const auto logPath = FilePath("crossuo.log");
+    // keep the previous runs' logs: a failed launch must not lose its log to
+    // the retry's truncating open
+    RotateLogFileGenerations(logPath);
     if (g_cli["packet-dump"].was_set())
     {
         g_LogEnabled = eLogSystem::LogSystemAll;
@@ -1500,22 +1554,31 @@ int main(int argc, char **argv)
 #endif // #if defined(USE_GL3) || defined(USE_GLES) || defined(USE_GL1)
         if (!g_GameWindow.Create(ClientWindowTitle().c_str(), false, 640, 480))
         {
-            // the SDL error is the real diagnosis (window subsystem, context
-            // probe or SDL_CreateWindow all funnel here); the old text blamed
-            // the configuration, which sent every report down the wrong path
+            // Create() covers video init, the GL probe, window creation, the
+            // renderer AND the data install, and SDL errors are sticky: the
+            // stage it recorded plus the (cleared-per-stage) SDL error together
+            // say WHERE boot died - the old text blamed the configuration or
+            // graphics for every failure, which sent reports down the wrong path
             const char *sdlError = SDL_GetError();
-            char message[640];
+            const astr_t &stage = g_GameWindow.GetCreateFailure();
+            char message[768];
             snprintf(
                 message,
                 sizeof(message),
-                "Failed to create the CrossUO client window.\n\n"
-                "Graphics error: %s\n\n"
-                "This is a window/OpenGL failure, not a configuration problem.\n"
+                "CrossUO failed to start.\n\n"
+                "Failed stage: %s\n"
+                "SDL error: %s\n\n"
                 "Details were written to:\n%s",
-                sdlError && sdlError[0] ? sdlError : "no SDL error reported",
+                stage.empty() ? "unknown (stage not recorded)" : stage.c_str(),
+                sdlError && sdlError[0] ? sdlError
+                                        : "none - the failing stage reported no SDL error",
                 fs_path_ascii(logPath));
-            Error(Client, "error initializing game window: %s", sdlError);
-            ErrorMessage(Client, message, "error initializing game window");
+            ErrorMessage(
+                Client,
+                message,
+                "boot failed: stage=%s sdl=%s",
+                stage.empty() ? "unknown" : stage.c_str(),
+                sdlError && sdlError[0] ? sdlError : "");
             return -1;
         }
     }

@@ -60,21 +60,24 @@ extern fatalErrorCb g_fatalErrorCb;
 #define Fatal(system, friendly_msg, ...)                                                           \
     do                                                                                             \
     {                                                                                              \
+        /* log BEFORE the modal dialog: the dialog blocks the thread, and a user who kills the    \
+         * process at it must not lose the details (the log is the report evidence) */             \
+        LOG_(system, FATAL, __VA_ARGS__);                                                          \
         if (g_fatalErrorCb)                                                                        \
         {                                                                                          \
             g_fatalErrorCb(friendly_msg);                                                          \
         }                                                                                          \
-        LOG_(system, FATAL, __VA_ARGS__);                                                          \
     } while (0);
 
 #define ErrorMessage(system, friendly_msg, ...)                                                    \
     do                                                                                             \
     {                                                                                              \
+        /* log BEFORE the modal dialog (see Fatal) */                                              \
+        LOG_(system, ERROR, __VA_ARGS__);                                                          \
         if (g_fatalErrorCb)                                                                        \
         {                                                                                          \
             g_fatalErrorCb(friendly_msg);                                                          \
         }                                                                                          \
-        LOG_(system, ERROR, __VA_ARGS__);                                                          \
     } while (0);
 
 #define INFO_DUMP(system, ...) LOG_DUMP_(system, 0, __VA_ARGS__)
