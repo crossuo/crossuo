@@ -55,10 +55,20 @@ wstr_t CObjectProperty::CreateTextData(bool extended) const
                         result = L"<basefont color=\"cyan\">";
                         break;
                     }
+                    case NT_FRIENDLY:
+                    {
+                        result = L"<basefont color=\"lime\">";
+                        break;
+                    }
                     case NT_SOMEONE_GRAY:
                     case NT_CRIMINAL:
                     {
                         result = L"<basefont color=\"gray\">";
+                        break;
+                    }
+                    case NT_ENEMY:
+                    {
+                        result = L"<basefont color=\"orange\">";
                         break;
                     }
                     case NT_MURDERER:
