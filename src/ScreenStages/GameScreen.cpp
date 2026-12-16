@@ -870,6 +870,7 @@ void CGameScreen::AddTileToRenderList(
                         go->AnimIndex, anim, go->IsMounted(), go->IsCorpse());
                     int textDrawX = drawX + character->OffsetX;
                     int textDrawY = drawY + character->OffsetY -
+                                    character->GetMountHeightOffset() -
                                     (character->OffsetZ + dims.Height + dims.CenterY);
 
                     for (CTextData *text = (CTextData *)textContainer.m_Items; text != nullptr;)

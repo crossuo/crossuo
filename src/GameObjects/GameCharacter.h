@@ -76,6 +76,7 @@ public:
         bool pingPong = false);
 
     uint16_t GetGraphicForAnimation() override;
+    int GetMountHeightOffset() const;
     uint8_t GetGroupForAnimation(uint16_t graphic, bool isParent);
     void GetAnimationGroup(ANIMATION_GROUPS group, uint8_t &animation);
     bool Staying() const { return AnimationGroup == AG_INVALID && m_Steps.empty(); }

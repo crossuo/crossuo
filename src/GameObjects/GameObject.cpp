@@ -143,7 +143,8 @@ void CGameObject::DrawObjectHandlesTexture()
         const auto dims = g_AnimationManager.GetAnimationDimensions(
             this->AnimIndex, anim, this->IsMounted(), this->IsCorpse());
         x += gc->OffsetX;
-        y += gc->OffsetY - (gc->OffsetZ + dims.Height + dims.CenterY + s_objectHandleOffsetY);
+        y += gc->OffsetY - (gc->OffsetZ + dims.Height + dims.CenterY + s_objectHandleOffsetY) -
+             gc->GetMountHeightOffset();
     }
     else if (IsCorpse())
     {
@@ -178,7 +179,9 @@ void CGameObject::SelectObjectHandlesTexture()
             const auto dims = g_AnimationManager.GetAnimationDimensions(
                 this->AnimIndex, anim, this->IsMounted(), this->IsCorpse());
             x += gc->OffsetX;
-            y += gc->OffsetY - (gc->OffsetZ + dims.Height + dims.CenterY + s_objectHandleOffsetY);
+            y += gc->OffsetY -
+                 (gc->OffsetZ + dims.Height + dims.CenterY + s_objectHandleOffsetY) -
+                 gc->GetMountHeightOffset();
         }
         else if (IsCorpse())
         {

@@ -126,8 +126,11 @@ void CGameCharacter::UpdateTextCoordinates()
         this->AnimIndex, anim, this->IsMounted(), this->IsCorpse());
     int offset = 0;
 
+    const int mountOffsetY = GetMountHeightOffset();
+
     int x = DrawX + OffsetX;
-    int y = DrawY + (OffsetY - OffsetZ) - ((dims.Height + dims.CenterY) + 8);
+    int y = DrawY + (OffsetY - OffsetZ) - mountOffsetY -
+            ((dims.Height + dims.CenterY) + 8);
 
     if (g_ConfigManager.GetDrawStatusState() == DCSS_ABOVE ||
         g_ConfigManager.AlwaysDisplayHumanoidsName == true)
@@ -142,6 +145,24 @@ void CGameCharacter::UpdateTextCoordinates()
         text->RealDrawX = x - (text->m_TextSprite.Width / 2);
         text->RealDrawY = y - offset;
     }
+}
+
+int CGameCharacter::GetMountHeightOffset() const
+{
+    int mountOffsetY = 0;
+    if (IsMounted())
+    {
+        CGameItem *goi = FindLayer(OL_MOUNT);
+        if (goi != nullptr)
+        {
+            const uint16_t mountID = goi->GetGraphicForAnimation();
+            if (mountID < MAX_ANIMATIONS_DATA_INDEX_COUNT)
+            {
+                mountOffsetY = g_Index.m_Anim[mountID].MountedHeightOffset;
+            }
+        }
+    }
+    return mountOffsetY;
 }
 
 void CGameCharacter::UpdateHitsTexture(uint8_t hits)
