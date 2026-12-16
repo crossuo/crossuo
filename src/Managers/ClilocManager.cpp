@@ -58,7 +58,7 @@ CCliloc::~CCliloc()
     m_File.Unload();
 }
 
-astr_t CCliloc::Load(uint32_t id)
+astr_t CCliloc::Load(uint32_t id, bool *found)
 {
     astr_t result;
     if (Loaded)
@@ -72,6 +72,10 @@ astr_t CCliloc::Load(uint32_t id)
             short len = m_File.ReadUInt16LE();
             if (currentID == id)
             {
+                if (found != nullptr)
+                {
+                    *found = true;
+                }
                 if (len > 0)
                 {
                     result = m_File.ReadString(len);
@@ -94,7 +98,8 @@ astr_t CCliloc::GetX(int id, bool toCamelCase, const char *default_value)
         return CONVERT_CASE(toCamelCase, (*it).second);
     }
 
-    astr_t result = Load(id);
+    bool found = false;
+    astr_t result = Load(id, &found);
     if (Language != "enu")
     {
         result = g_ClilocManager.Cliloc("enu")->GetX(id, toCamelCase, default_value);
@@ -102,15 +107,17 @@ astr_t CCliloc::GetX(int id, bool toCamelCase, const char *default_value)
 
     if (result.length() == 0)
     {
-        if (default_value == nullptr)
+        if (default_value != nullptr)
         {
+            result = default_value;
+        }
+        else if (!found)
+        {
+            // only an id absent from the file is a missing cliloc; an entry
+            // present with an empty string stays empty (nothing to render)
             char str[50];
             snprintf(str, sizeof(str), "Unknown Cliloc #%i", id);
             result = str;
-        }
-        else
-        {
-            result = default_value;
         }
     }
     return CONVERT_CASE(toCamelCase, result);

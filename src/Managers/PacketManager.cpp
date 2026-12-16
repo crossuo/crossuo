@@ -3689,7 +3689,10 @@ PACKET_HANDLER(ExtendedCommand)
                 xuoassist::g_AssistantEvents->OnJournalMessage(message);
 #endif
                 const uint8_t font = uint8_t(g_ConfigManager.ChatFont); // 0x03
-                g_Game.CreateUnicodeTextMessage(TT_OBJECT, serial, font, 0x3B2, str);
+                if (str.length() != 0)
+                {
+                    g_Game.CreateUnicodeTextMessage(TT_OBJECT, serial, font, 0x3B2, str);
+                }
             }
 
             str = {};

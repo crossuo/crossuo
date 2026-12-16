@@ -10,7 +10,7 @@
 
 class CCliloc : public CBaseQueueItem
 {
-    astr_t Load(uint32_t id);
+    astr_t Load(uint32_t id, bool *found = nullptr);
     astr_t GetX(int id, bool toCamelCase, const char *default_value);
 
 public:
