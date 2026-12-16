@@ -2766,6 +2766,17 @@ PACKET_HANDLER(SetWeather)
         return;
     }
 
+    // The server re-sends this packet while an episode runs (the density ramps
+    // 0..70..0 with the type held constant). Re-applying every copy restarts
+    // the particle effects and repeats the "It begins to ..." notice, so apply
+    // only when the type changes or the previous weather already expired.
+    // g_Weather.Timer is the activity marker: SetWeather arms it for WEATHER_TIMER
+    // the stop types and expiry clear it.
+    if (g_Weather.Type == type && g_Weather.Timer >= g_Ticks)
+    {
+        return;
+    }
+
     SetWeather(type, count, temperature);
 }
 
