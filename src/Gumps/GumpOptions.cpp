@@ -87,6 +87,7 @@ enum
     ID_GO_P2_OLD_STYLE_STATUSBAR,
     ID_GO_P2_ORIGINAL_PARTY_STATUSBAR,
     ID_GO_P2_APPLY_STATE_COLOR_ON_CHARACTERS,
+    ID_GO_P2_APPLY_STATE_COLOR_ON_NPCS,
     ID_GO_P2_CHANGE_FIELDS_GRAPHIC,
     ID_GO_P2_PAPERDOLL_SLOTS,
     ID_GO_P2_DRAW_CHARACTER_BARS_ALWAYS,
@@ -586,6 +587,11 @@ void CGumpOptions::InitToolTip()
         case ID_GO_P2_APPLY_STATE_COLOR_ON_CHARACTERS:
         {
             g_ToolTip.Set(L"Colorize poisoned or paralyzed characters in the world", 160);
+            break;
+        }
+        case ID_GO_P2_APPLY_STATE_COLOR_ON_NPCS:
+        {
+            g_ToolTip.Set(L"Colorize poisoned or paralyzed NPCs in the world", 160);
             break;
         }
         case ID_GO_P2_SPELL_ICONS_ALPHA:
@@ -1358,6 +1364,11 @@ void CGumpOptions::DrawPage2()
         new CGUICheckbox(ID_GO_P2_APPLY_STATE_COLOR_ON_CHARACTERS, 0x00D2, 0x00D3, 0x00D2, 0, y));
     checkbox->Checked = g_OptionsConfig.GetApplyStateColorOnCharacters();
     checkbox->SetTextParameters(0, L"Colorize characters by state", g_OptionsTextColor);
+    y += h;
+    checkbox = (CGUICheckbox *)html->Add(
+        new CGUICheckbox(ID_GO_P2_APPLY_STATE_COLOR_ON_NPCS, 0x00D2, 0x00D3, 0x00D2, 0, y));
+    checkbox->Checked = g_OptionsConfig.GetApplyStateColorOnNPCs();
+    checkbox->SetTextParameters(0, L"Colorize NPCs by state", g_OptionsTextColor);
     y += h;
     checkbox = (CGUICheckbox *)html->Add(
         new CGUICheckbox(ID_GO_P2_CHANGE_FIELDS_GRAPHIC, 0x00D2, 0x00D3, 0x00D2, 0, y));
@@ -3246,6 +3257,10 @@ void CGumpOptions::GUMP_CHECKBOX_EVENT_C
             {
                 g_OptionsConfig.SetApplyStateColorOnCharacters(state);
             }
+            else if (serial == ID_GO_P2_APPLY_STATE_COLOR_ON_NPCS)
+            {
+                g_OptionsConfig.SetApplyStateColorOnNPCs(state);
+            }
             else if (serial == ID_GO_P2_CHANGE_FIELDS_GRAPHIC)
             {
                 g_OptionsConfig.SetChangeFieldsGraphic(state);
@@ -4053,6 +4068,7 @@ void CGumpOptions::ApplyPageChanges()
             g_ConfigManager.SetOriginalPartyStatusbar(g_OptionsConfig.GetOriginalPartyStatusbar());
             g_ConfigManager.SetApplyStateColorOnCharacters(
                 g_OptionsConfig.GetApplyStateColorOnCharacters());
+            g_ConfigManager.SetApplyStateColorOnNPCs(g_OptionsConfig.GetApplyStateColorOnNPCs());
             g_ConfigManager.SetChangeFieldsGraphic(g_OptionsConfig.GetChangeFieldsGraphic());
             g_ConfigManager.SetPaperdollSlots(g_OptionsConfig.GetPaperdollSlots());
             g_ConfigManager.DrawStatusConditionState = g_OptionsConfig.DrawStatusConditionState;

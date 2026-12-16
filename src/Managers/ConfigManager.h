@@ -29,6 +29,7 @@ protected:
     bool m_OldStyleStatusbar = false;
     bool m_OriginalPartyStatusbar = false;
     bool m_ApplyStateColorOnCharacters = false;
+    bool m_ApplyStateColorOnNPCs = true;
     bool m_ChangeFieldsGraphic = false;
     bool m_PaperdollSlots = false;
     uint8_t m_DrawAuraState = 0;
@@ -198,6 +199,9 @@ public:
 
     bool GetApplyStateColorOnCharacters() const { return m_ApplyStateColorOnCharacters; };
     void SetApplyStateColorOnCharacters(bool val);
+
+    bool GetApplyStateColorOnNPCs() const { return m_ApplyStateColorOnNPCs; };
+    void SetApplyStateColorOnNPCs(bool val);
 
     bool GetChangeFieldsGraphic() const { return m_ChangeFieldsGraphic; };
     void SetChangeFieldsGraphic(bool val);

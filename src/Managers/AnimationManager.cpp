@@ -1046,7 +1046,8 @@ void CAnimationManager::DrawCharacter(CGameCharacter *obj, int x, int y)
     {
         Color = 0;
 
-        if (g_ConfigManager.GetApplyStateColorOnCharacters())
+        if (g_ConfigManager.GetApplyStateColorOnCharacters() &&
+            (obj->IsPlayer() || g_ConfigManager.GetApplyStateColorOnNPCs()))
         {
             if (obj->IsPoisoned() || obj->SA_Poisoned)
             {

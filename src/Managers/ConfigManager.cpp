@@ -66,6 +66,7 @@ enum
     CMKC_OLD_STYLE_STATUSBAR,
     CMKC_ORIGINAL_PARTY_STATUSBAR,
     CMKC_APPLY_STATE_COLOR_ON_CHARACTERS,
+    CMKC_APPLY_STATE_COLOR_ON_NPCS,
     CMKC_CHANGE_FIELDS_GRAPHIC,
     CMKC_PAPERDOLL_SLOTS,
     CMKC_DRAW_STATUS_CONDITION_STATE,
@@ -205,6 +206,7 @@ static const ConfigEntry s_Keys[] = {
     { CMKC_OLD_STYLE_STATUSBAR, "oldstylestatusbar" },
     { CMKC_ORIGINAL_PARTY_STATUSBAR, "originalpartystatusbar" },
     { CMKC_APPLY_STATE_COLOR_ON_CHARACTERS, "applystatecoloroncharacters" },
+    { CMKC_APPLY_STATE_COLOR_ON_NPCS, "applystatecoloronnpcs" },
     { CMKC_CHANGE_FIELDS_GRAPHIC, "changefieldsgraphic" },
     { CMKC_AUTO_OPEN_DOOR, "autoopendoors" },
     { CMKC_ALWAYS_DISPLAY_HUMANOIDS_NAME, "alwaysdisplayhumanoidsname" },
@@ -409,6 +411,7 @@ void CConfigManager::DefaultPage2()
     m_SpellIconAlpha = 0x7F;
     m_OldStyleStatusbar = false;
     m_ApplyStateColorOnCharacters = true;
+    m_ApplyStateColorOnNPCs = true;
     m_OriginalPartyStatusbar = false;
     m_ChangeFieldsGraphic = false;
     m_PaperdollSlots = true;
@@ -707,6 +710,17 @@ void CConfigManager::SetApplyStateColorOnCharacters(bool val)
     }
 
     m_ApplyStateColorOnCharacters = state;
+}
+
+void CConfigManager::SetApplyStateColorOnNPCs(bool val)
+{
+    bool state = val;
+    if ((g_GameFeaturesFlags & OFF_COLORED_CHARACTERS_STATE) == 0u)
+    {
+        state = false;
+    }
+
+    m_ApplyStateColorOnNPCs = state;
 }
 
 void CConfigManager::SetDrawAuraState(uint8_t val)
@@ -1114,6 +1128,9 @@ bool CConfigManager::Load(const fs_path &path)
                     break;
                 case CMKC_APPLY_STATE_COLOR_ON_CHARACTERS:
                     SetApplyStateColorOnCharacters(str_to_bool(strings[1]));
+                    break;
+                case CMKC_APPLY_STATE_COLOR_ON_NPCS:
+                    SetApplyStateColorOnNPCs(str_to_bool(strings[1]));
                     break;
                 case CMKC_CHANGE_FIELDS_GRAPHIC:
                     SetChangeFieldsGraphic(str_to_bool(strings[1]));
@@ -1591,6 +1608,7 @@ void CConfigManager::SaveSection(TextFileWriter &writer)
         writer.WriteBool("OldStyleStatusbar", m_OldStyleStatusbar);
         writer.WriteBool("OriginalPartyStatusbar", m_OriginalPartyStatusbar);
         writer.WriteBool("ApplyStateColorOnCharacters", m_ApplyStateColorOnCharacters);
+        writer.WriteBool("ApplyStateColorOnNPCs", m_ApplyStateColorOnNPCs);
         writer.WriteBool("ChangeFieldsGraphic", m_ChangeFieldsGraphic);
         writer.WriteBool("PaperdollSlots", m_PaperdollSlots);
         writer.WriteInt("DrawStatusConditionState", DrawStatusConditionState);
